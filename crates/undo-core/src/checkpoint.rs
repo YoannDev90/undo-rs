@@ -30,6 +30,7 @@ pub fn valid_name(name: &str) -> bool {
         && name != "."
         && name != ".."
         && !name.starts_with('-')
+        && !name.starts_with('.')
         && !name.chars().any(|c| c == '/' || c == '\0')
 }
 
@@ -111,10 +112,8 @@ pub fn referenced() -> io::Result<Vec<String>> {
 pub fn prune() -> io::Result<usize> {
     let mut dropped = 0;
     for c in list()? {
-        if !session::root().join(&c.id).is_dir() {
-            if remove(&c.name).is_ok() {
-                dropped += 1;
-            }
+        if !session::root().join(&c.id).is_dir() && remove(&c.name).is_ok() {
+            dropped += 1;
         }
     }
     Ok(dropped)

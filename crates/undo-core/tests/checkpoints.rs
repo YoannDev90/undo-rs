@@ -58,7 +58,7 @@ fn checkpoints_name_sessions_and_prune_cleanly() {
 
 #[test]
 fn checkpoint_names_cannot_escape_the_directory() {
-    for name in ["", ".", "..", "a/b", "../x", "-n", "nul\0"] {
+    for name in ["", ".", "..", "a/b", "../x", "-n", "nul\0", ".hidden"] {
         assert!(!checkpoint::valid_name(name), "{name:?} should be rejected");
     }
     for name in ["before-cleanup", "a.b", "x_1", "Résumé"] {
