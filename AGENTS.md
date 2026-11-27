@@ -1,0 +1,47 @@
+# AGENTS.md
+
+Rust port of [`edaywalid/undo`](https://github.com/edaywalid/undo). One Cargo
+workspace, three crates, no runtime dependencies beyond `libc`.
+
+## Build and test
+
+```sh
+cargo build --release      # target/release/{undo,libundo.so}
+cargo test                 # unit + journal/metadata tests
+make e2e                   # end-to-end suite against the release build
+sh tests/differential.sh   # journal parity with the C shim; skips if absent
+```
+
+`make test` runs the unit tests, a debug build, and `tests/e2e.sh`.
+`tests/e2e.sh` honours `UNDO_BIN` and `UNDO_LIB`, so CI points it at the
+release artifacts.
+
+## Layout
+
+- `crates/undo-core` — journal encoding, session directories, replay engine,
+  limits. No FFI; safe to unit test.
+- `crates/undo-cli` — the `undo` binary and the unified diff renderer.
+- `crates/undo-shim` — `libundo.so`, built as a `cdylib`. Interposes libc
+  calls, writes backups and journal lines.
+- `shell/` — bash, zsh and fish hooks. They arm `LD_PRELOAD` and
+  `UNDO_SESSION` around each command.
+- `tests/` — `e2e.sh` (behaviour) and `differential.sh` (byte parity with the
+  C implementation).
+
+## Rules for the shim
+
+Everything in `crates/undo-shim` runs inside someone else's libc call:
+
+- no allocation, no formatting, no panics, no unwinding;
+- never call a symbol the crate interposes — resolve the real one with
+  `real!`/`real_sym!`;
+- paths are `[u8; PMAX]`/`&[u8]`, never `String`; filenames need not be UTF-8;
+- the journal format and session layout must stay byte-compatible with the
+  Go implementation; `tests/differential.sh` is the guard.
+
+## Conventions
+
+- Edition 2024, `libc` is the only dependency, `panic = "abort"` in every
+  profile.
+- `cargo fmt --check` is enforced in CI; build with `RUSTFLAGS=-D warnings`.
+- Keep user-facing messages in the CLI (`crates/undo-cli`), not in the shim.
