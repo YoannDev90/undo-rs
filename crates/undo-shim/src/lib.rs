@@ -1,0 +1,954 @@
+//! libundo.so -- an `LD_PRELOAD` shim that journals destructive libc calls
+//! so the `undo` CLI can revert them.
+//!
+//! Armed only when `UNDO_SESSION` points at a session directory. For every
+//! destructive call it saves the affected file into `$UNDO_SESSION/data/`
+//! (hardlink, reflink or copy) and appends a record to the journal.
+//!
+//! Rules for anything added here: no allocation, no formatting, no panics,
+//! and every libc function this file interposes must be called through its
+//! `real!` pointer, never by name.
+
+#![allow(non_snake_case)]
+// every function here is an `unsafe extern "C"` entry point; wrapping each
+// body again in `unsafe {}` would add noise without adding a check
+#![allow(unsafe_op_in_unsafe_fn)]
+
+mod meta;
+mod store;
+mod sys;
+
+use core::ffi::{c_char, c_int, c_void};
+use libc::{mode_t, off_t};
+
+use store::{ignored, jwrite, mod_seen, save_file};
+use sys::{AT_FDCWD, PMAX, Reentry, abs_path, armed, cbytes, errno, fd_path, fmt_octal};
+
+type OpenAtFn = unsafe extern "C" fn(c_int, *const c_char, c_int, ...) -> c_int;
+
+const RENAME_EXCHANGE: c_int = 1 << 1;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Skip,
+    /// regular file, backup taken
+    Saved,
+    /// symlink, target recorded
+    Symlink,
+    /// existed but could not be saved
+    Lost,
+    /// did not exist and is being created
+    Created,
+    Renamed,
+    RenamedBak,
+    Exchange,
+}
+
+fn is_reg(st: &libc::stat) -> bool {
+    (st.st_mode as u32 & libc::S_IFMT) == libc::S_IFREG
+}
+
+fn is_lnk(st: &libc::stat) -> bool {
+    (st.st_mode as u32 & libc::S_IFMT) == libc::S_IFLNK
+}
+
+fn is_dir(st: &libc::stat) -> bool {
+    (st.st_mode as u32 & libc::S_IFMT) == libc::S_IFDIR
+}
+
+fn lstat(path: &[u8; PMAX]) -> Option<libc::stat> {
+    let mut st: libc::stat = unsafe { core::mem::zeroed() };
+    let rc = unsafe { libc::lstat(path.as_ptr() as *const c_char, &mut st) };
+    (rc == 0).then_some(st)
+}
+
+// ------------------------------------------------------------ unlink
+
+fn unlink_pre(
+    dirfd: c_int,
+    path: *const c_char,
+    abs: &mut [u8; PMAX],
+    bak: &mut [u8; PMAX],
+    lnk: &mut [u8; PMAX],
+) -> Kind {
+    if abs_path(dirfd, path, abs).is_none() {
+        return Kind::Skip;
+    }
+    let Some(st) = lstat(abs) else {
+        return Kind::Skip;
+    };
+    if is_lnk(&st) {
+        let n = unsafe {
+            libc::readlink(
+                abs.as_ptr() as *const c_char,
+                lnk.as_mut_ptr() as *mut c_char,
+                PMAX - 1,
+            )
+        };
+        if n >= 0 {
+            lnk[n as usize] = 0;
+            return Kind::Symlink;
+        }
+        return Kind::Skip;
+    }
+    if is_reg(&st) {
+        if ignored(cbytes(abs)) {
+            return Kind::Skip;
+        }
+        return if save_file(abs, false, bak) {
+            Kind::Saved
+        } else {
+            Kind::Lost
+        };
+    }
+    Kind::Skip
+}
+
+fn unlink_post(rc: c_int, abs: &[u8; PMAX], bak: &[u8; PMAX], lnk: &[u8; PMAX], kind: Kind) {
+    if rc == 0 {
+        match kind {
+            Kind::Saved => jwrite(b"unlink", &[cbytes(abs), cbytes(bak)]),
+            Kind::Symlink => jwrite(b"rmlink", &[cbytes(abs), cbytes(lnk)]),
+            Kind::Lost => jwrite(b"lost", &[cbytes(abs), b"unlink"]),
+            _ => {}
+        }
+    } else if kind == Kind::Saved {
+        unsafe { libc::unlink(bak.as_ptr() as *const c_char) };
+    }
+}
+
+fn rmdir_pre(dirfd: c_int, path: *const c_char, abs: &mut [u8; PMAX], mode: &mut [u8; 8]) -> usize {
+    if abs_path(dirfd, path, abs).is_none() {
+        return 0;
+    }
+    let Some(st) = lstat(abs) else { return 0 };
+    if !is_dir(&st) || ignored(cbytes(abs)) {
+        return 0;
+    }
+    fmt_octal(st.st_mode as u32 & 0o7777, mode)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn unlink(path: *const c_char) -> c_int {
+    let real = real!(b"unlink\0", unsafe extern "C" fn(*const c_char) -> c_int);
+    if !armed() {
+        return real(path);
+    }
+    let _g = match Reentry::acquire() {
+        Some(g) => g,
+        None => return real(path),
+    };
+    let mut abs = [0u8; PMAX];
+    let mut bak = [0u8; PMAX];
+    let mut lnk = [0u8; PMAX];
+    let kind = unlink_pre(AT_FDCWD, path, &mut abs, &mut bak, &mut lnk);
+    let rc = real(path);
+    unlink_post(rc, &abs, &bak, &lnk, kind);
+    rc
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn unlinkat(dirfd: c_int, path: *const c_char, flags: c_int) -> c_int {
+    let real = real!(
+        b"unlinkat\0",
+        unsafe extern "C" fn(c_int, *const c_char, c_int) -> c_int
+    );
+    if !armed() {
+        return real(dirfd, path, flags);
+    }
+    let _g = match Reentry::acquire() {
+        Some(g) => g,
+        None => return real(dirfd, path, flags),
+    };
+    let mut abs = [0u8; PMAX];
+    let mut bak = [0u8; PMAX];
+    let mut lnk = [0u8; PMAX];
+    let mut mode = [0u8; 8];
+    let mut mlen = 0;
+    let mut kind = Kind::Skip;
+    if flags & libc::AT_REMOVEDIR != 0 {
+        mlen = rmdir_pre(dirfd, path, &mut abs, &mut mode);
+    } else {
+        kind = unlink_pre(dirfd, path, &mut abs, &mut bak, &mut lnk);
+    }
+    let rc = real(dirfd, path, flags);
+    if flags & libc::AT_REMOVEDIR != 0 {
+        if rc == 0 && mlen > 0 {
+            jwrite(b"rmdir", &[cbytes(&abs), &mode[..mlen]]);
+        }
+    } else {
+        unlink_post(rc, &abs, &bak, &lnk, kind);
+    }
+    rc
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rmdir(path: *const c_char) -> c_int {
+    let real = real!(b"rmdir\0", unsafe extern "C" fn(*const c_char) -> c_int);
+    if !armed() {
+        return real(path);
+    }
+    let _g = match Reentry::acquire() {
+        Some(g) => g,
+        None => return real(path),
+    };
+    let mut abs = [0u8; PMAX];
+    let mut mode = [0u8; 8];
+    let mlen = rmdir_pre(AT_FDCWD, path, &mut abs, &mut mode);
+    let rc = real(path);
+    if rc == 0 && mlen > 0 {
+        jwrite(b"rmdir", &[cbytes(&abs), &mode[..mlen]]);
+    }
+    rc
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn remove(path: *const c_char) -> c_int {
+    let real = real!(b"remove\0", unsafe extern "C" fn(*const c_char) -> c_int);
+    if !armed() {
+        return real(path);
+    }
+    let mut abs = [0u8; PMAX];
+    let is_directory = abs_path(AT_FDCWD, path, &mut abs).is_some()
+        && lstat(&abs).map(|st| is_dir(&st)).unwrap_or(false);
+    if is_directory {
+        return rmdir(path);
+    }
+    unlink(path)
+}
+
+// ------------------------------------------------------------ rename
+
+fn rename_pre(
+    ofd: c_int,
+    oldp: *const c_char,
+    nfd: c_int,
+    newp: *const c_char,
+    flags: c_int,
+    absold: &mut [u8; PMAX],
+    absnew: &mut [u8; PMAX],
+    bak: &mut [u8; PMAX],
+) -> Kind {
+    if abs_path(ofd, oldp, absold).is_none() || abs_path(nfd, newp, absnew).is_none() {
+        return Kind::Skip;
+    }
+    // Skip only when the move stays entirely inside ignored trees; a move
+    // that rescues a file out of one must stay recoverable.
+    if ignored(cbytes(absold)) && ignored(cbytes(absnew)) {
+        return Kind::Skip;
+    }
+    if flags & RENAME_EXCHANGE != 0 {
+        return Kind::Exchange;
+    }
+    if let Some(st) = lstat(absnew) {
+        if is_reg(&st) && save_file(absnew, false, bak) {
+            return Kind::RenamedBak;
+        }
+    }
+    Kind::Renamed
+}
+
+fn rename_post(rc: c_int, absold: &[u8; PMAX], absnew: &[u8; PMAX], bak: &[u8; PMAX], kind: Kind) {
+    if rc == 0 {
+        match kind {
+            Kind::Renamed => jwrite(b"rename", &[cbytes(absold), cbytes(absnew), b"-"]),
+            Kind::RenamedBak => jwrite(b"rename", &[cbytes(absold), cbytes(absnew), cbytes(bak)]),
+            Kind::Exchange => jwrite(b"exchange", &[cbytes(absold), cbytes(absnew)]),
+            _ => {}
+        }
+    } else if kind == Kind::RenamedBak {
+        unsafe { libc::unlink(bak.as_ptr() as *const c_char) };
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rename(oldp: *const c_char, newp: *const c_char) -> c_int {
+    let real = real!(
+        b"rename\0",
+        unsafe extern "C" fn(*const c_char, *const c_char) -> c_int
+    );
+    if !armed() {
+        return real(oldp, newp);
+    }
+    let _g = match Reentry::acquire() {
+        Some(g) => g,
+        None => return real(oldp, newp),
+    };
+    let mut absold = [0u8; PMAX];
+    let mut absnew = [0u8; PMAX];
+    let mut bak = [0u8; PMAX];
+    let kind = rename_pre(
+        AT_FDCWD,
+        oldp,
+        AT_FDCWD,
+        newp,
+        0,
+        &mut absold,
+        &mut absnew,
+        &mut bak,
+    );
+    let rc = real(oldp, newp);
+    rename_post(rc, &absold, &absnew, &bak, kind);
+    rc
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn renameat(
+    ofd: c_int,
+    oldp: *const c_char,
+    nfd: c_int,
+    newp: *const c_char,
+) -> c_int {
+    let real = real!(
+        b"renameat\0",
+        unsafe extern "C" fn(c_int, *const c_char, c_int, *const c_char) -> c_int
+    );
+    if !armed() {
+        return real(ofd, oldp, nfd, newp);
+    }
+    let _g = match Reentry::acquire() {
+        Some(g) => g,
+        None => return real(ofd, oldp, nfd, newp),
+    };
+    let mut absold = [0u8; PMAX];
+    let mut absnew = [0u8; PMAX];
+    let mut bak = [0u8; PMAX];
+    let kind = rename_pre(ofd, oldp, nfd, newp, 0, &mut absold, &mut absnew, &mut bak);
+    let rc = real(ofd, oldp, nfd, newp);
+    rename_post(rc, &absold, &absnew, &bak, kind);
+    rc
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn renameat2(
+    ofd: c_int,
+    oldp: *const c_char,
+    nfd: c_int,
+    newp: *const c_char,
+    flags: c_int,
+) -> c_int {
+    let real = real!(
+        b"renameat2\0",
+        unsafe extern "C" fn(c_int, *const c_char, c_int, *const c_char, c_int) -> c_int
+    );
+    if !armed() {
+        return real(ofd, oldp, nfd, newp, flags);
+    }
+    let _g = match Reentry::acquire() {
+        Some(g) => g,
+        None => return real(ofd, oldp, nfd, newp, flags),
+    };
+    let mut absold = [0u8; PMAX];
+    let mut absnew = [0u8; PMAX];
+    let mut bak = [0u8; PMAX];
+    let kind = rename_pre(
+        ofd,
+        oldp,
+        nfd,
+        newp,
+        flags,
+        &mut absold,
+        &mut absnew,
+        &mut bak,
+    );
+    let rc = real(ofd, oldp, nfd, newp, flags);
+    rename_post(rc, &absold, &absnew, &bak, kind);
+    rc
+}
+
+// ------------------------------------------------------------- create
+
+fn journal_created(dirfd: c_int, path: *const c_char) {
+    let mut abs = [0u8; PMAX];
+    if abs_path(dirfd, path, &mut abs).is_some() && !ignored(cbytes(&abs)) {
+        jwrite(b"create", &[cbytes(&abs)]);
+    }
+}
+
+/// A directory is undone with rmdir, not unlink, so it gets its own op the
+/// way the C shim does it.
+fn journal_dir_created(dirfd: c_int, path: *const c_char) {
+    let mut abs = [0u8; PMAX];
+    if abs_path(dirfd, path, &mut abs).is_some() && !ignored(cbytes(&abs)) {
+        jwrite(b"mkdir", &[cbytes(&abs)]);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mkdir(path: *const c_char, mode: mode_t) -> c_int {
+    let real = real!(
+        b"mkdir\0",
+        unsafe extern "C" fn(*const c_char, mode_t) -> c_int
+    );
+    if !armed() {
+        return real(path, mode);
+    }
+    let _g = match Reentry::acquire() {
+        Some(g) => g,
+        None => return real(path, mode),
+    };
+    let rc = real(path, mode);
+    if rc == 0 {
+        journal_dir_created(AT_FDCWD, path);
+    }
+    rc
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mkdirat(dirfd: c_int, path: *const c_char, mode: mode_t) -> c_int {
+    let real = real!(
+        b"mkdirat\0",
+        unsafe extern "C" fn(c_int, *const c_char, mode_t) -> c_int
+    );
+    if !armed() {
+        return real(dirfd, path, mode);
+    }
+    let _g = match Reentry::acquire() {
+        Some(g) => g,
+        None => return real(dirfd, path, mode),
+    };
+    let rc = real(dirfd, path, mode);
+    if rc == 0 {
+        journal_dir_created(dirfd, path);
+    }
+    rc
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn symlink(target: *const c_char, linkpath: *const c_char) -> c_int {
+    let real = real!(
+        b"symlink\0",
+        unsafe extern "C" fn(*const c_char, *const c_char) -> c_int
+    );
+    if !armed() {
+        return real(target, linkpath);
+    }
+    let _g = match Reentry::acquire() {
+        Some(g) => g,
+        None => return real(target, linkpath),
+    };
+    let rc = real(target, linkpath);
+    if rc == 0 {
+        journal_created(AT_FDCWD, linkpath);
+    }
+    rc
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn symlinkat(
+    target: *const c_char,
+    dirfd: c_int,
+    linkpath: *const c_char,
+) -> c_int {
+    let real = real!(
+        b"symlinkat\0",
+        unsafe extern "C" fn(*const c_char, c_int, *const c_char) -> c_int
+    );
+    if !armed() {
+        return real(target, dirfd, linkpath);
+    }
+    let _g = match Reentry::acquire() {
+        Some(g) => g,
+        None => return real(target, dirfd, linkpath),
+    };
+    let rc = real(target, dirfd, linkpath);
+    if rc == 0 {
+        journal_created(dirfd, linkpath);
+    }
+    rc
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn link(oldp: *const c_char, newp: *const c_char) -> c_int {
+    let real = real!(
+        b"link\0",
+        unsafe extern "C" fn(*const c_char, *const c_char) -> c_int
+    );
+    if !armed() {
+        return real(oldp, newp);
+    }
+    let _g = match Reentry::acquire() {
+        Some(g) => g,
+        None => return real(oldp, newp),
+    };
+    let rc = real(oldp, newp);
+    if rc == 0 {
+        journal_created(AT_FDCWD, newp);
+    }
+    rc
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn linkat(
+    ofd: c_int,
+    oldp: *const c_char,
+    nfd: c_int,
+    newp: *const c_char,
+    flags: c_int,
+) -> c_int {
+    let real = real!(
+        b"linkat\0",
+        unsafe extern "C" fn(c_int, *const c_char, c_int, *const c_char, c_int) -> c_int
+    );
+    if !armed() {
+        return real(ofd, oldp, nfd, newp, flags);
+    }
+    let _g = match Reentry::acquire() {
+        Some(g) => g,
+        None => return real(ofd, oldp, nfd, newp, flags),
+    };
+    let rc = real(ofd, oldp, nfd, newp, flags);
+    if rc == 0 {
+        journal_created(nfd, newp);
+    }
+    rc
+}
+
+// -------------------------------------------------------------- chmod
+
+fn chmod_pre(dirfd: c_int, path: *const c_char, abs: &mut [u8; PMAX], mode: &mut [u8; 8]) -> usize {
+    if abs_path(dirfd, path, abs).is_none() || ignored(cbytes(abs)) {
+        return 0;
+    }
+    let mut st: libc::stat = unsafe { core::mem::zeroed() };
+    if unsafe { libc::stat(abs.as_ptr() as *const c_char, &mut st) } != 0 {
+        return 0;
+    }
+    fmt_octal(st.st_mode as u32 & 0o7777, mode)
+}
+
+fn chmod_post(rc: c_int, abs: &[u8; PMAX], oldmode: &[u8], newmode: u32, ok: bool) {
+    if rc != 0 || !ok {
+        return;
+    }
+    let mut buf = [0u8; 8];
+    let n = fmt_octal(newmode & 0o7777, &mut buf);
+    if oldmode != &buf[..n] {
+        jwrite(b"chmod", &[cbytes(abs), oldmode, &buf[..n]]);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn chmod(path: *const c_char, mode: mode_t) -> c_int {
+    let real = real!(
+        b"chmod\0",
+        unsafe extern "C" fn(*const c_char, mode_t) -> c_int
+    );
+    if !armed() {
+        return real(path, mode);
+    }
+    let _g = match Reentry::acquire() {
+        Some(g) => g,
+        None => return real(path, mode),
+    };
+    let mut abs = [0u8; PMAX];
+    let mut oldmode = [0u8; 8];
+    let n = chmod_pre(AT_FDCWD, path, &mut abs, &mut oldmode);
+    let rc = real(path, mode);
+    chmod_post(rc, &abs, &oldmode[..n], mode, n > 0);
+    rc
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fchmodat(
+    dirfd: c_int,
+    path: *const c_char,
+    mode: mode_t,
+    flags: c_int,
+) -> c_int {
+    let real = real!(
+        b"fchmodat\0",
+        unsafe extern "C" fn(c_int, *const c_char, mode_t, c_int) -> c_int
+    );
+    if !armed() {
+        return real(dirfd, path, mode, flags);
+    }
+    let _g = match Reentry::acquire() {
+        Some(g) => g,
+        None => return real(dirfd, path, mode, flags),
+    };
+    let mut abs = [0u8; PMAX];
+    let mut oldmode = [0u8; 8];
+    let n = chmod_pre(dirfd, path, &mut abs, &mut oldmode);
+    let rc = real(dirfd, path, mode, flags);
+    chmod_post(rc, &abs, &oldmode[..n], mode, n > 0);
+    rc
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fchmod(fd: c_int, mode: mode_t) -> c_int {
+    let real = real!(b"fchmod\0", unsafe extern "C" fn(c_int, mode_t) -> c_int);
+    if !armed() {
+        return real(fd, mode);
+    }
+    let _g = match Reentry::acquire() {
+        Some(g) => g,
+        None => return real(fd, mode),
+    };
+    let mut abs = [0u8; PMAX];
+    let mut oldmode = [0u8; 8];
+    let mut n = 0;
+    if fd_path(fd, &mut abs).is_some() && !ignored(cbytes(&abs)) {
+        let mut st: libc::stat = unsafe { core::mem::zeroed() };
+        if unsafe { libc::stat(abs.as_ptr() as *const c_char, &mut st) } == 0 {
+            n = fmt_octal(st.st_mode as u32 & 0o7777, &mut oldmode);
+        }
+    }
+    let rc = real(fd, mode);
+    chmod_post(rc, &abs, &oldmode[..n], mode, n > 0);
+    rc
+}
+
+// ----------------------------------------------------------- truncate
+
+fn backup_for_truncate(abs: &[u8; PMAX], bak: &mut [u8; PMAX], dir: &[u8]) -> bool {
+    let Some(st) = lstat(abs) else { return false };
+    if !is_reg(&st) || ignored(cbytes(abs)) || mod_seen(cbytes(abs), dir) {
+        return false;
+    }
+    save_file(abs, true, bak)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn truncate(path: *const c_char, length: off_t) -> c_int {
+    let real = real!(
+        b"truncate\0",
+        unsafe extern "C" fn(*const c_char, off_t) -> c_int
+    );
+    if !armed() {
+        return real(path, length);
+    }
+    let _g = match Reentry::acquire() {
+        Some(g) => g,
+        None => return real(path, length),
+    };
+    let mut abs = [0u8; PMAX];
+    let mut bak = [0u8; PMAX];
+    let mut have = false;
+    if let Some(dir) = sys::session_dir() {
+        if abs_path(AT_FDCWD, path, &mut abs).is_some() {
+            have = backup_for_truncate(&abs, &mut bak, dir);
+        }
+    }
+    let rc = real(path, length);
+    if rc == 0 && have {
+        jwrite(b"mod", &[cbytes(&abs), cbytes(&bak)]);
+    } else if have {
+        libc::unlink(bak.as_ptr() as *const c_char);
+    }
+    rc
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn truncate64(path: *const c_char, length: i64) -> c_int {
+    truncate(path, length as off_t)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ftruncate(fd: c_int, length: off_t) -> c_int {
+    let real = real!(b"ftruncate\0", unsafe extern "C" fn(c_int, off_t) -> c_int);
+    if !armed() {
+        return real(fd, length);
+    }
+    let _g = match Reentry::acquire() {
+        Some(g) => g,
+        None => return real(fd, length),
+    };
+    let mut abs = [0u8; PMAX];
+    let mut bak = [0u8; PMAX];
+    let mut have = false;
+    if let Some(dir) = sys::session_dir() {
+        if fd_path(fd, &mut abs).is_some() {
+            have = backup_for_truncate(&abs, &mut bak, dir);
+        }
+    }
+    let rc = real(fd, length);
+    if rc == 0 && have {
+        jwrite(b"mod", &[cbytes(&abs), cbytes(&bak)]);
+    } else if have {
+        libc::unlink(bak.as_ptr() as *const c_char);
+    }
+    rc
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ftruncate64(fd: c_int, length: i64) -> c_int {
+    ftruncate(fd, length as off_t)
+}
+
+// --------------------------------------------------------------- open
+
+fn open_pre(
+    dir: &[u8],
+    dirfd: c_int,
+    path: *const c_char,
+    flags: c_int,
+    abs: &mut [u8; PMAX],
+    bak: &mut [u8; PMAX],
+) -> Kind {
+    if (flags & libc::O_TMPFILE) == libc::O_TMPFILE {
+        return Kind::Skip;
+    }
+    let writes = (flags & (libc::O_WRONLY | libc::O_RDWR)) != 0;
+    if !writes && (flags & libc::O_CREAT) == 0 {
+        return Kind::Skip;
+    }
+    if abs_path(dirfd, path, abs).is_none() {
+        return Kind::Skip;
+    }
+    let mut have = lstat(abs);
+    if let Some(st) = &have {
+        if is_lnk(st) {
+            // writing through a symlink modifies the target; journal the
+            // target so restore swaps content instead of clobbering the link
+            let mut rp = [0u8; PMAX];
+            let r = unsafe {
+                libc::realpath(
+                    abs.as_ptr() as *const c_char,
+                    rp.as_mut_ptr() as *mut c_char,
+                )
+            };
+            if r.is_null() {
+                return Kind::Skip;
+            }
+            let n = unsafe { libc::strlen(rp.as_ptr() as *const c_char) };
+            abs[..n].copy_from_slice(&rp[..n]);
+            abs[n] = 0;
+            have = lstat(abs);
+        }
+    }
+    if ignored(cbytes(abs)) {
+        return Kind::Skip;
+    }
+    match have {
+        Some(st) => {
+            if writes && is_reg(&st) {
+                if mod_seen(cbytes(abs), dir) {
+                    return Kind::Skip;
+                }
+                if save_file(abs, true, bak) {
+                    Kind::Saved
+                } else {
+                    Kind::Lost
+                }
+            } else {
+                Kind::Skip
+            }
+        }
+        None => {
+            if errno() == libc::ENOENT && (flags & libc::O_CREAT) != 0 {
+                Kind::Created
+            } else {
+                Kind::Skip
+            }
+        }
+    }
+}
+
+fn open_post(ok: bool, abs: &[u8; PMAX], bak: &[u8; PMAX], kind: Kind) {
+    if ok {
+        match kind {
+            Kind::Saved => jwrite(b"mod", &[cbytes(abs), cbytes(bak)]),
+            Kind::Created => jwrite(b"create", &[cbytes(abs)]),
+            Kind::Lost => jwrite(b"lost", &[cbytes(abs), b"write"]),
+            _ => {}
+        }
+    } else if kind == Kind::Saved {
+        unsafe { libc::unlink(bak.as_ptr() as *const c_char) };
+    }
+}
+
+fn open_common(dirfd: c_int, path: *const c_char, flags: c_int, mode: mode_t) -> c_int {
+    let real = real!(b"openat\0", OpenAtFn);
+    if !armed() {
+        return unsafe { real(dirfd, path, flags, mode) };
+    }
+    let _g = match Reentry::acquire() {
+        Some(g) => g,
+        None => return unsafe { real(dirfd, path, flags, mode) },
+    };
+    let mut abs = [0u8; PMAX];
+    let mut bak = [0u8; PMAX];
+    let kind = match sys::session_dir() {
+        Some(dir) => open_pre(dir, dirfd, path, flags, &mut abs, &mut bak),
+        None => Kind::Skip,
+    };
+    let fd = unsafe { real(dirfd, path, flags, mode) };
+    open_post(fd >= 0, &abs, &bak, kind);
+    fd
+}
+
+// `open` is variadic in C. Rust cannot define a C-variadic function on
+// stable, so this takes the mode unconditionally; the caller only passes it
+// when O_CREAT or O_TMPFILE is set, and it is only read in that case. The
+// ABI leaves the register unread otherwise, on every target we support.
+#[allow(invalid_runtime_symbol_definitions)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn open(path: *const c_char, flags: c_int, mode: mode_t) -> c_int {
+    open_common(AT_FDCWD, path, flags, mode)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn open64(path: *const c_char, flags: c_int, mode: mode_t) -> c_int {
+    open_common(AT_FDCWD, path, flags | libc::O_LARGEFILE, mode)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn openat(
+    dirfd: c_int,
+    path: *const c_char,
+    flags: c_int,
+    mode: mode_t,
+) -> c_int {
+    open_common(dirfd, path, flags, mode)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn openat64(
+    dirfd: c_int,
+    path: *const c_char,
+    flags: c_int,
+    mode: mode_t,
+) -> c_int {
+    open_common(dirfd, path, flags | libc::O_LARGEFILE, mode)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn creat(path: *const c_char, mode: mode_t) -> c_int {
+    open_common(
+        AT_FDCWD,
+        path,
+        libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC,
+        mode,
+    )
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn creat64(path: *const c_char, mode: mode_t) -> c_int {
+    open_common(
+        AT_FDCWD,
+        path,
+        libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC | libc::O_LARGEFILE,
+        mode,
+    )
+}
+
+// fortified entry points used when the flags are not constant
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __open_2(path: *const c_char, flags: c_int) -> c_int {
+    open_common(AT_FDCWD, path, flags, 0)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __open64_2(path: *const c_char, flags: c_int) -> c_int {
+    open_common(AT_FDCWD, path, flags | libc::O_LARGEFILE, 0)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __openat_2(dirfd: c_int, path: *const c_char, flags: c_int) -> c_int {
+    open_common(dirfd, path, flags, 0)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __openat64_2(dirfd: c_int, path: *const c_char, flags: c_int) -> c_int {
+    open_common(dirfd, path, flags | libc::O_LARGEFILE, 0)
+}
+
+// --------------------------------------------------------------- fopen
+//
+// glibc's fopen calls open internally, and internal calls do not go through
+// the PLT, so it has to be interposed on its own.
+
+fn fopen_flags(mode: *const c_char) -> c_int {
+    if mode.is_null() {
+        return libc::O_RDONLY;
+    }
+    let m = unsafe { core::ffi::CStr::from_ptr(mode) }.to_bytes();
+    let plus = m.contains(&b'+');
+    match m.first() {
+        Some(b'w') => {
+            (if plus { libc::O_RDWR } else { libc::O_WRONLY }) | libc::O_CREAT | libc::O_TRUNC
+        }
+        Some(b'a') => {
+            (if plus { libc::O_RDWR } else { libc::O_WRONLY }) | libc::O_CREAT | libc::O_APPEND
+        }
+        Some(b'r') => {
+            if plus {
+                libc::O_RDWR
+            } else {
+                libc::O_RDONLY
+            }
+        }
+        _ => libc::O_RDONLY,
+    }
+}
+
+type FopenFn = unsafe extern "C" fn(*const c_char, *const c_char) -> *mut libc::FILE;
+
+fn fopen_common(real: FopenFn, path: *const c_char, mode: *const c_char) -> *mut libc::FILE {
+    if !armed() {
+        return unsafe { real(path, mode) };
+    }
+    let _g = match Reentry::acquire() {
+        Some(g) => g,
+        None => return unsafe { real(path, mode) },
+    };
+    let mut abs = [0u8; PMAX];
+    let mut bak = [0u8; PMAX];
+    let flags = fopen_flags(mode);
+    let kind = match sys::session_dir() {
+        Some(dir) => open_pre(dir, AT_FDCWD, path, flags, &mut abs, &mut bak),
+        None => Kind::Skip,
+    };
+    let f = unsafe { real(path, mode) };
+    open_post(!f.is_null(), &abs, &bak, kind);
+    f
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fopen(path: *const c_char, mode: *const c_char) -> *mut libc::FILE {
+    let real = real_opt!(b"fopen\0", FopenFn);
+    fopen_common(real, path, mode)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fopen64(path: *const c_char, mode: *const c_char) -> *mut libc::FILE {
+    let real = real_opt!(b"fopen64\0", FopenFn);
+    fopen_common(real, path, mode)
+}
+
+type FreopenFn =
+    unsafe extern "C" fn(*const c_char, *const c_char, *mut libc::FILE) -> *mut libc::FILE;
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn freopen(
+    path: *const c_char,
+    mode: *const c_char,
+    stream: *mut libc::FILE,
+) -> *mut libc::FILE {
+    let real = real_opt!(b"freopen\0", FreopenFn);
+    if !armed() || path.is_null() {
+        return real(path, mode, stream);
+    }
+    let _g = match Reentry::acquire() {
+        Some(g) => g,
+        None => return real(path, mode, stream),
+    };
+    let mut abs = [0u8; PMAX];
+    let mut bak = [0u8; PMAX];
+    let flags = fopen_flags(mode);
+    let kind = match sys::session_dir() {
+        Some(dir) => open_pre(dir, AT_FDCWD, path, flags, &mut abs, &mut bak),
+        None => Kind::Skip,
+    };
+    let f = real(path, mode, stream);
+    open_post(!f.is_null(), &abs, &bak, kind);
+    f
+}
+
+/// Keeps the linker from dropping the symbols we only export for `dlsym`.
+#[unsafe(no_mangle)]
+pub extern "C" fn undo_shim_abi_version() -> c_int {
+    let _ = core::mem::size_of::<*mut c_void>();
+    unsafe { libc::getpid() as c_int }
+}
