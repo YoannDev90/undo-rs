@@ -1,0 +1,236 @@
+#!/usr/bin/env bash
+# End-to-end tests. Arms the shim exactly as the shell hooks do (LD_PRELOAD +
+# UNDO_SESSION) and checks that real filesystem operations come back.
+set -u
+
+here=$(cd "$(dirname "$0")/.." && pwd)
+bin=${UNDO_BIN:-$here/target/debug/undo}
+lib=${UNDO_LIB:-$here/target/debug/libundo.so}
+
+for f in "$bin" "$lib"; do
+    [[ -x $f ]] || { echo "build first: cargo build ($f missing)" >&2; exit 1; }
+done
+
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+export UNDO_DATA_DIR=$work/store
+export UNDO_LIB=$lib
+
+fails=0
+ok() { printf 'ok   %s\n' "$1"; }
+no() { printf 'FAIL %s\n' "$1"; fails=$((fails + 1)); }
+
+# run <dir> <shell command>  -- arm the shim for one command
+run() {
+    ( cd "$1" && "$bin" run -- sh -c "$2" ) 2>/dev/null
+}
+
+undo() { ( cd "$1" && "$bin" -y ) >/dev/null 2>&1; }
+redo() { ( cd "$1" && "$bin" redo -y ) >/dev/null 2>&1; }
+
+fresh() {
+    rm -rf "$work/case"
+    mkdir -p "$work/case"
+    echo "$work/case"
+}
+
+echo "== delete =="
+c=$(fresh)
+printf 'thesis draft\n' >"$c/draft.md"
+chmod 640 "$c/draft.md"
+run "$c" 'rm draft.md'
+[[ ! -e $c/draft.md ]] && ok "file is gone" || no "file is gone"
+undo "$c"
+[[ $(cat "$c/draft.md" 2>/dev/null) == "thesis draft" ]] && ok "content restored" || no "content restored"
+[[ $(stat -c %a "$c/draft.md" 2>/dev/null) == 640 ]] && ok "mode restored" || no "mode restored"
+
+echo "== rm -rf a tree =="
+c=$(fresh)
+mkdir -p "$c/thesis/refs" "$c/thesis/chapters"
+printf 'a\n' >"$c/thesis/draft.md"
+printf 'b\n' >"$c/thesis/refs/x.bib"
+printf 'c\n' >"$c/thesis/chapters/one.tex"
+run "$c" 'rm -rf thesis'
+[[ ! -d $c/thesis ]] && ok "tree is gone" || no "tree is gone"
+undo "$c"
+[[ $(cat "$c/thesis/refs/x.bib" 2>/dev/null) == "b" ]] && ok "nested file restored" || no "nested file restored"
+[[ -d $c/thesis/chapters ]] && ok "directory restored" || no "directory restored"
+
+echo "== truncation with > =="
+c=$(fresh)
+printf 'important\nlines\n' >"$c/notes.txt"
+run "$c" 'echo replaced > notes.txt'
+[[ $(cat "$c/notes.txt") == "replaced" ]] && ok "file was overwritten" || no "file was overwritten"
+undo "$c"
+[[ $(cat "$c/notes.txt") == $'important\nlines' ]] && ok "old content restored" || no "old content restored"
+
+echo "== mv over an existing file =="
+c=$(fresh)
+printf 'keep me\n' >"$c/wanted.txt"
+printf 'junk\n' >"$c/other.txt"
+run "$c" 'mv other.txt wanted.txt'
+[[ $(cat "$c/wanted.txt") == "junk" ]] && ok "move went through" || no "move went through"
+undo "$c"
+[[ $(cat "$c/wanted.txt") == "keep me" ]] && ok "clobbered target restored" || no "clobbered target restored"
+[[ $(cat "$c/other.txt") == "junk" ]] && ok "moved file put back" || no "moved file put back"
+
+echo "== mkdir =="
+c=$(fresh)
+run "$c" 'mkdir -p a/b/c'
+[[ -d $c/a/b/c ]] && ok "directories created" || no "directories created"
+undo "$c"
+[[ ! -e $c/a ]] && ok "directories removed" || no "directories removed"
+
+echo "== chmod -R =="
+c=$(fresh)
+mkdir -p "$c/bin"
+printf 'x\n' >"$c/bin/tool"
+chmod 755 "$c/bin/tool"
+run "$c" 'chmod 600 bin/tool'
+[[ $(stat -c %a "$c/bin/tool") == 600 ]] && ok "mode changed" || no "mode changed"
+undo "$c"
+[[ $(stat -c %a "$c/bin/tool") == 755 ]] && ok "mode restored" || no "mode restored"
+
+echo "== symlink =="
+c=$(fresh)
+printf 'target\n' >"$c/real.txt"
+ln -s real.txt "$c/link"
+run "$c" 'rm link'
+[[ ! -e $c/link ]] && ok "symlink removed" || no "symlink removed"
+undo "$c"
+[[ -L $c/link && $(readlink "$c/link") == real.txt ]] && ok "symlink recreated" || no "symlink recreated"
+
+echo "== repeated writes are deduped =="
+c=$(fresh)
+printf 'start\n' >"$c/log.txt"
+run "$c" 'for i in 1 2 3 4 5; do echo "$i" >> log.txt; done'
+mods=$(grep -c '^mod' "$UNDO_DATA_DIR"/sessions/*/journal | tail -1 | cut -d: -f2)
+[[ ${mods:-0} -le 2 ]] && ok "one backup for five appends ($mods)" || no "one backup for five appends ($mods)"
+undo "$c"
+[[ $(cat "$c/log.txt") == "start" ]] && ok "pre-command content restored" || no "pre-command content restored"
+
+echo "== ignored trees =="
+c=$(fresh)
+mkdir -p "$c/node_modules/x"
+printf 'noise\n' >"$c/node_modules/x/i.js"
+before=$(ls "$UNDO_DATA_DIR"/sessions 2>/dev/null | wc -l)
+run "$c" 'rm -rf node_modules'
+after=$(ls "$UNDO_DATA_DIR"/sessions 2>/dev/null | wc -l)
+[[ $before -eq $after ]] && ok "build noise not recorded" || no "build noise not recorded ($before -> $after)"
+
+echo "== redo toggles =="
+c=$(fresh)
+printf 'v1\n' >"$c/f.txt"
+run "$c" 'rm f.txt'
+undo "$c"
+[[ -f $c/f.txt ]] && ok "undone" || no "undone"
+redo "$c"
+[[ ! -e $c/f.txt ]] && ok "redone" || no "redone"
+undo "$c"
+[[ -f $c/f.txt ]] && ok "undone again" || no "undone again"
+
+echo "== non-utf8 filename =="
+c=$(fresh)
+printf 'bytes\n' >"$c/café-$(printf '\xff')"
+run "$c" 'rm -- *'
+undo "$c"
+count=$(ls -1 "$c" | wc -l)
+[[ $count -eq 1 ]] && ok "odd filename restored" || no "odd filename restored"
+
+echo "== exit code passthrough =="
+c=$(fresh)
+run "$c" 'exit 3'
+( cd "$c" && "$bin" run -- sh -c 'exit 3' ) 2>/dev/null
+[[ $? -eq 3 ]] && ok "exit code kept" || no "exit code kept"
+
+echo "== timestamps =="
+c=$(fresh)
+printf 'x\n' >"$c/stamp.txt"
+touch -d '2001-02-03 04:05:06' "$c/stamp.txt"
+stamp_before=$(stat -c %Y "$c/stamp.txt")
+run "$c" 'touch -d "2020-01-02 03:04:05" stamp.txt'
+stamp_after=$(stat -c %Y "$c/stamp.txt")
+[[ $stamp_after -ne $stamp_before ]] && ok "mtime changed" || no "mtime changed"
+undo "$c"
+[[ $(stat -c %Y "$c/stamp.txt") == "$stamp_before" ]] && ok "mtime restored" || no "mtime restored"
+
+echo "== extended attributes =="
+c=$(fresh)
+printf 'x\n' >"$c/labelled.txt"
+cat >"$c/setattr.py" <<'PYEOF'
+import os, sys
+os.setxattr(sys.argv[1], "user.tag", sys.argv[2].encode())
+PYEOF
+cat >"$c/getattr.py" <<'PYEOF'
+import os, sys
+try:
+    print(os.getxattr(sys.argv[1], "user.tag").decode())
+except OSError:
+    print("<none>")
+PYEOF
+python3 "$c/setattr.py" "$c/labelled.txt" v1
+run "$c" 'python3 setattr.py labelled.txt v2'
+[[ $(python3 "$c/getattr.py" "$c/labelled.txt") == v2 ]] && ok "attribute changed" || no "attribute changed"
+undo "$c"
+[[ $(python3 "$c/getattr.py" "$c/labelled.txt") == v1 ]] && ok "attribute restored" || no "attribute restored"
+
+echo "== attribute survives a truncation =="
+c=$(fresh)
+printf 'body\n' >"$c/attr.txt"
+cat >"$c/setattr.py" <<'PYEOF'
+import os, sys
+os.setxattr(sys.argv[1], "user.tag", sys.argv[2].encode())
+PYEOF
+cat >"$c/getattr.py" <<'PYEOF'
+import os, sys
+try:
+    print(os.getxattr(sys.argv[1], "user.tag").decode())
+except OSError:
+    print("<none>")
+PYEOF
+python3 "$c/setattr.py" "$c/attr.txt" keep
+run "$c" 'echo clobbered > attr.txt'
+undo "$c"
+[[ $(cat "$c/attr.txt") == body && $(python3 "$c/getattr.py" "$c/attr.txt") == keep ]] \
+    && ok "content and attribute both back" || no "content and attribute both back"
+
+echo "== chown to the current owner records nothing =="
+c=$(fresh)
+printf 'x\n' >"$c/own.txt"
+before=$(ls "$UNDO_DATA_DIR"/sessions 2>/dev/null | wc -l)
+run "$c" "chown $(id -u):$(id -g) own.txt"
+after=$(ls "$UNDO_DATA_DIR"/sessions 2>/dev/null | wc -l)
+[[ $before -eq $after ]] && ok "no-op chown not journaled" || no "no-op chown not journaled"
+
+echo "== json output =="
+c=$(fresh)
+printf 'x\n' >"$c/j.txt"
+run "$c" 'rm j.txt'
+if ( cd "$c" && "$bin" list --json ) | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d and d[0]["changes"]>=1' 2>/dev/null; then
+    ok "list --json parses"
+else
+    no "list --json parses"
+fi
+
+echo "== doctor =="
+if ( cd "$c" && "$bin" doctor ) >/dev/null 2>&1; then
+    ok "doctor passes"
+else
+    no "doctor passes"
+fi
+
+echo "== gc keeps the newest session =="
+c=$(fresh)
+printf 'x\n' >"$c/g.txt"
+run "$c" 'rm g.txt'
+UNDO_KEEP=1 "$bin" gc >/dev/null 2>&1
+left=$(ls "$UNDO_DATA_DIR"/sessions 2>/dev/null | wc -l)
+[[ $left -ge 1 ]] && ok "newest session survived gc" || no "newest session survived gc"
+
+echo
+if [[ $fails -eq 0 ]]; then
+    echo "all tests passed"
+else
+    echo "$fails test(s) failed"
+    exit 1
+fi

@@ -1,0 +1,850 @@
+//! undo -- revert what the last command did to the filesystem.
+
+mod diff;
+
+use std::env;
+use std::ffi::OsString;
+use std::fs;
+use std::io::{self, BufRead, Write};
+use std::os::unix::process::ExitStatusExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode};
+
+use undo_core::config;
+use undo_core::restore::{self, Direction, Options, Outcome};
+use undo_core::session::{self as sess, Session};
+use undo_core::{Op, util};
+
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+const USAGE: &str = "\
+undo - revert what the last command did to the filesystem
+
+usage:
+  undo [flags]            revert the most recent command that changed files
+  undo -i                 pick a session and entries interactively
+  undo apply <id> [flags] revert a specific session
+  undo redo [id] [flags]  re-apply an undone session
+  undo diff [id]          show what a session changed, with content diffs
+  undo run [--] <cmd...>  run one command with the shim armed (no hook needed)
+  undo list               list recent sessions
+  undo show [id]          show what a session changed
+  undo gc                 prune old, empty, and oversized sessions
+  undo purge              delete all stored sessions and backups
+  undo doctor             check the install and run a live self-test
+
+flags:
+  -n, --dry-run   show what would happen without doing it
+  -y, --yes       skip the confirmation prompt
+      --force     overwrite files that changed after the session
+      --json      machine-readable output (list, show)
+  -V, --version   print version
+";
+
+fn main() -> ExitCode {
+    let argv: Vec<String> = env::args().skip(1).collect();
+    // `undo run` takes the rest of argv verbatim, before any flag parsing
+    if argv.first().map(String::as_str) == Some("run") {
+        return ExitCode::from(cmd_run(&argv[1..]).clamp(0, 255) as u8);
+    }
+
+    let mut opts = Options::default();
+    let (mut yes, mut interactive, mut json) = (false, false, false);
+    let mut args: Vec<String> = Vec::new();
+    for a in &argv {
+        match a.as_str() {
+            "-n" | "--dry-run" => opts.dry_run = true,
+            "-y" | "--yes" => yes = true,
+            "--force" => opts.force = true,
+            // accepted for parity with the original; only `uninstall` used it
+            "--purge" => {}
+            "-i" | "--interactive" => interactive = true,
+            "--json" => json = true,
+            "-V" | "--version" => {
+                println!("undo {VERSION}");
+                return ExitCode::SUCCESS;
+            }
+            "-h" | "--help" | "help" => {
+                print!("{USAGE}");
+                return ExitCode::SUCCESS;
+            }
+            other => args.push(other.to_string()),
+        }
+    }
+
+    if interactive {
+        return ExitCode::from(cmd_interactive(&opts, yes).clamp(0, 255) as u8);
+    }
+
+    if args.is_empty() {
+        let s = match sess::latest() {
+            Ok(s) => s,
+            Err(_) => {
+                if env::var_os("UNDO_HOOK").is_none() {
+                    eprintln!(
+                        "undo: nothing to undo, and the shell hook is not active here.\n\
+                         run 'undo doctor' to see how to turn it on"
+                    );
+                } else {
+                    eprintln!("undo: nothing to undo");
+                }
+                return ExitCode::FAILURE;
+            }
+        };
+        return ExitCode::from(cmd_apply(&s, Direction::Undo, &opts, yes).clamp(0, 255) as u8);
+    }
+
+    let code = match args[0].as_str() {
+        "list" | "ls" => cmd_list(json),
+        "show" => cmd_show(&args[1..], json),
+        "diff" => cmd_diff(&args[1..]),
+        "gc" => cmd_gc(args.get(1).map(String::as_str) == Some("--auto")),
+        "purge" => cmd_purge(yes, opts.force),
+        "doctor" => cmd_doctor(),
+        "apply" => match args.get(1) {
+            Some(id) => match sess::get(id) {
+                Ok(s) => cmd_apply(&s, Direction::Undo, &opts, yes),
+                Err(_) => {
+                    eprintln!("undo: no such session {:?}", id);
+                    1
+                }
+            },
+            None => {
+                eprintln!("undo: apply needs a session id");
+                2
+            }
+        },
+        "redo" => {
+            let found = match args.get(1) {
+                Some(id) => sess::get(id),
+                None => sess::latest_undone(),
+            };
+            match found {
+                Ok(s) => cmd_apply(&s, Direction::Redo, &opts, yes),
+                Err(_) => {
+                    eprintln!("undo: nothing to redo");
+                    1
+                }
+            }
+        }
+        other => {
+            eprintln!("undo: unknown command {other:?}\n");
+            print!("{USAGE}");
+            2
+        }
+    };
+    ExitCode::from(code.clamp(0, 255) as u8)
+}
+
+// ------------------------------------------------------------------ undo
+
+fn preview(s: &Session, full: bool) {
+    println!("$ {}  ({}, {} changes)", s.cmd, s.when(), s.entries.len());
+    let show = if s.entries.len() > 10 && !full {
+        &s.entries[..10]
+    } else {
+        &s.entries[..]
+    };
+    for e in show {
+        println!("  {}", e.describe());
+    }
+    if s.entries.len() > show.len() {
+        println!(
+            "  ... and {} more (undo show {})",
+            s.entries.len() - show.len(),
+            s.short_id()
+        );
+    }
+}
+
+fn report(res: &Outcome, opts: &Options, dir: Direction) {
+    if opts.dry_run {
+        println!();
+        for a in &res.actions {
+            println!("{a}");
+        }
+    }
+    for w in &res.skipped {
+        eprintln!("skipped: {w}");
+    }
+    if !opts.dry_run {
+        let verb = if dir == Direction::Undo {
+            "restored"
+        } else {
+            "re-applied"
+        };
+        println!("{verb} {} change(s)", res.done);
+    }
+}
+
+fn cmd_apply(s: &Session, dir: Direction, opts: &Options, yes: bool) -> i32 {
+    if s.entries.is_empty() {
+        eprintln!("undo: session recorded no changes");
+        return 1;
+    }
+    if s.live() && !opts.force {
+        // chained like `rm x && undo`: the whole line is one session, so undo
+        // is running inside the very session it is asked to revert
+        if env::var_os("UNDO_SESSION")
+            .map(|v| Path::new(&v) == s.dir)
+            .unwrap_or(false)
+        {
+            eprintln!(
+                "undo: this is the command line you are running right now.\n\
+                 undo works on finished commands, so run it on its own line:\n  \
+                 rm x\n  undo"
+            );
+            return 1;
+        }
+        eprintln!(
+            "undo: the command may still be running (pid {}); --force to override",
+            s.pid
+        );
+        return 1;
+    }
+    if let Some(d) = &s.degraded {
+        if dir == Direction::Undo {
+            eprintln!("warning: {d}");
+            eprintln!(
+                "warning: this session is incomplete; changes after that point cannot be reverted"
+            );
+        }
+    }
+    if dir == Direction::Undo && s.undone {
+        eprintln!(
+            "undo: session was already undone (undo redo {} to re-apply)",
+            s.short_id()
+        );
+        return 1;
+    }
+    if dir == Direction::Redo && !s.undone {
+        eprintln!("undo: session is not undone, nothing to redo");
+        return 1;
+    }
+
+    preview(s, opts.dry_run);
+    if !opts.dry_run && !yes {
+        let prompt = if dir == Direction::Undo {
+            "\nrevert this? [y/N] "
+        } else {
+            "\nre-apply this? [y/N] "
+        };
+        if !confirm(prompt) {
+            println!("aborted");
+            return 0;
+        }
+    }
+    match restore::run(s, dir, opts) {
+        Ok(res) => {
+            report(&res, opts, dir);
+            0
+        }
+        Err(e) => {
+            eprintln!("undo: {e}");
+            1
+        }
+    }
+}
+
+// ------------------------------------------------------------- listing
+
+fn cmd_list(json: bool) -> i32 {
+    let sessions = match sess::list() {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("undo: {e}");
+            return 1;
+        }
+    };
+    if json {
+        let items: Vec<String> = sessions
+            .iter()
+            .filter(|s| !s.entries.is_empty())
+            .map(|s| {
+                format!(
+                    "{{\"id\":{},\"command\":{},\"changes\":{},\"undone\":{},\"degraded\":{}}}",
+                    jstr(&s.id),
+                    jstr(&s.cmd),
+                    s.entries.len(),
+                    s.undone,
+                    match &s.degraded {
+                        Some(d) => jstr(d),
+                        None => "null".into(),
+                    }
+                )
+            })
+            .collect();
+        println!("[{}]", items.join(","));
+        return 0;
+    }
+    let mut shown = 0;
+    for s in &sessions {
+        if s.entries.is_empty() {
+            continue;
+        }
+        shown += 1;
+        let mark = if s.degraded.is_some() {
+            "!"
+        } else if s.undone {
+            "u"
+        } else {
+            " "
+        };
+        let cmd = truncate(&s.cmd, 60);
+        println!(
+            "{mark} {}  {}  {:3} changes  {}",
+            s.short_id(),
+            s.when(),
+            s.entries.len(),
+            cmd
+        );
+    }
+    if shown == 0 {
+        println!("no sessions recorded (is the shell hook sourced?)");
+    }
+    0
+}
+
+fn cmd_show(args: &[String], json: bool) -> i32 {
+    let found = match args.first() {
+        Some(id) => sess::get(id),
+        None => sess::latest(),
+    };
+    let s = match found {
+        Ok(s) => s,
+        Err(_) => {
+            eprintln!("undo: no such session");
+            return 1;
+        }
+    };
+    if json {
+        let items: Vec<String> = s
+            .entries
+            .iter()
+            .map(|e| {
+                format!(
+                    "{{\"op\":{},\"description\":{}}}",
+                    jstr(e.op.as_str()),
+                    jstr(&e.describe())
+                )
+            })
+            .collect();
+        println!(
+            "{{\"id\":{},\"command\":{},\"undone\":{},\"entries\":[{}]}}",
+            jstr(&s.id),
+            jstr(&s.cmd),
+            s.undone,
+            items.join(",")
+        );
+        return 0;
+    }
+    println!("session {} ({})\n$ {}\n", s.short_id(), s.when(), s.cmd);
+    if let Some(d) = &s.degraded {
+        println!("  ! {d}");
+        println!("  ! changes after that point were not recorded\n");
+    }
+    for (i, e) in s.entries.iter().enumerate() {
+        println!("  {:2}  {}", i + 1, e.describe());
+    }
+    if s.undone {
+        println!("\ncurrently undone (undo redo to re-apply)");
+    }
+    0
+}
+
+/// `a/tmp/x` rather than `a//tmp/x` for an absolute path.
+fn label(prefix: &str, path: &str) -> String {
+    match path.strip_prefix('/') {
+        Some(rest) => format!("{prefix}/{rest}"),
+        None => format!("{prefix}/{path}"),
+    }
+}
+
+fn cmd_diff(args: &[String]) -> i32 {
+    let found = match args.first() {
+        Some(id) => sess::get(id),
+        None => sess::latest(),
+    };
+    let s = match found {
+        Ok(s) => s,
+        Err(_) => {
+            eprintln!("undo: no such session");
+            return 1;
+        }
+    };
+    println!("session {} ({})\n$ {}\n", s.short_id(), s.when(), s.cmd);
+    let mut printed = 0;
+    for e in &s.entries {
+        let text = match e.op {
+            Op::Mod => {
+                let before = fs::read(e.path(1).unwrap_or(Path::new(""))).unwrap_or_default();
+                let after = fs::read(e.path(0).unwrap_or(Path::new(""))).unwrap_or_default();
+                diff::unified(
+                    &before,
+                    &after,
+                    &label("a", &e.text(0)),
+                    &label("b", &e.text(0)),
+                )
+            }
+            Op::Unlink => {
+                let before = fs::read(e.path(1).unwrap_or(Path::new(""))).unwrap_or_default();
+                diff::unified(
+                    &before,
+                    b"",
+                    &label("a", &e.text(0)),
+                    &label("b", &e.text(0)),
+                )
+            }
+            Op::Create => {
+                let after = fs::read(e.path(0).unwrap_or(Path::new(""))).unwrap_or_default();
+                diff::unified(
+                    b"",
+                    &after,
+                    &label("a", &e.text(0)),
+                    &label("b", &e.text(0)),
+                )
+            }
+            _ => String::new(),
+        };
+        if text.is_empty() {
+            continue;
+        }
+        printed += 1;
+        print!("{text}");
+        if !text.ends_with("\n\n") {
+            println!();
+        }
+    }
+    if printed == 0 {
+        println!("no content changes to show");
+    }
+    0
+}
+
+// ------------------------------------------------------------ storage
+
+fn cmd_gc(auto: bool) -> i32 {
+    let limits = config::limits();
+    match sess::gc(limits.keep, limits.max_store) {
+        Ok(n) => {
+            if !auto {
+                println!("removed {n} session(s)");
+            }
+            0
+        }
+        Err(e) => {
+            if !auto {
+                eprintln!("undo: {e}");
+            }
+            0
+        }
+    }
+}
+
+fn cmd_purge(yes: bool, force: bool) -> i32 {
+    let sessions = match sess::list() {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("undo: {e}");
+            return 1;
+        }
+    };
+    if sessions.is_empty() {
+        println!("store is already empty");
+        return 0;
+    }
+    if !yes
+        && !confirm(&format!(
+            "delete {} session(s) and every stored backup? [y/N] ",
+            sessions.len()
+        ))
+    {
+        println!("aborted");
+        return 0;
+    }
+    let mut removed = 0;
+    for s in &sessions {
+        if s.live() && !force {
+            eprintln!(
+                "skipped {}: command may still be running (pid {})",
+                s.short_id(),
+                s.pid
+            );
+            continue;
+        }
+        if s.remove().is_ok() {
+            removed += 1;
+        }
+    }
+    println!("purged {removed} session(s)");
+    0
+}
+
+// ---------------------------------------------------------------- run
+
+fn find_shim() -> Option<PathBuf> {
+    if let Some(p) = env::var_os("UNDO_LIB") {
+        if !p.is_empty() {
+            return Some(PathBuf::from(p));
+        }
+    }
+    let mut candidates = Vec::new();
+    if let Ok(exe) = env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join("../lib/undo/libundo.so"));
+            candidates.push(dir.join("../lib/libundo.so"));
+            candidates.push(dir.join("../build/libundo.so"));
+        }
+    }
+    if let Some(home) = env::var_os("HOME") {
+        candidates.push(PathBuf::from(home).join(".local/lib/undo/libundo.so"));
+    }
+    candidates.push(PathBuf::from("/usr/local/lib/undo/libundo.so"));
+    candidates.push(PathBuf::from("/usr/lib/undo/libundo.so"));
+    candidates.into_iter().find(|p| p.exists())
+}
+
+/// The shim first, then whatever else was preloaded. Any libundo.so already
+/// in LD_PRELOAD is dropped: two copies both intercept and record each
+/// other's backups.
+fn preload(shim: &Path) -> OsString {
+    let mut out = OsString::from(shim);
+    if let Some(existing) = env::var_os("LD_PRELOAD") {
+        for p in env::split_paths(&existing) {
+            if p.as_os_str().is_empty() || p.file_name().map(|n| n == "libundo.so").unwrap_or(false)
+            {
+                continue;
+            }
+            out.push(":");
+            out.push(p);
+        }
+    }
+    out
+}
+
+fn cmd_run(args: &[String]) -> i32 {
+    let args = match args.first() {
+        Some(first) if first == "--" => &args[1..],
+        _ => args,
+    };
+    if args.is_empty() {
+        eprintln!("undo: run needs a command: undo run -- <cmd> [args...]");
+        return 2;
+    }
+    let Some(shim) = find_shim() else {
+        eprintln!("undo: libundo.so not found; set UNDO_LIB or make install");
+        return 1;
+    };
+    let s = match sess::create(&args.join(" ")) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("undo: {e}");
+            return 1;
+        }
+    };
+
+    let status = Command::new(&args[0])
+        .args(&args[1..])
+        .env("UNDO_SESSION", &s.dir)
+        .env("LD_PRELOAD", preload(&shim))
+        .status();
+    let _ = s.mark_done();
+
+    let code = match status {
+        Ok(st) => st.code().unwrap_or_else(|| 128 + st.signal().unwrap_or(0)),
+        Err(e) => {
+            let _ = s.remove();
+            eprintln!("undo: {e}");
+            return 1;
+        }
+    };
+
+    match sess::get(&s.id) {
+        Ok(fresh) if !fresh.entries.is_empty() => eprintln!(
+            "undo: captured {} change(s), run 'undo' to revert",
+            fresh.entries.len()
+        ),
+        _ => {
+            let _ = s.remove();
+        }
+    }
+    code
+}
+
+// -------------------------------------------------------------- doctor
+
+fn cmd_doctor() -> i32 {
+    let mut bad = 0;
+    println!("undo {VERSION}");
+
+    match fs::create_dir_all(sess::root()) {
+        Ok(()) => {
+            sess::tighten_perms();
+            println!("  ok    store {}", sess::data_dir().display());
+        }
+        Err(e) => {
+            println!("  FAIL  store {}: {e}", sess::data_dir().display());
+            bad += 1;
+        }
+    }
+
+    let shim = find_shim();
+    match &shim {
+        Some(p) => println!("  ok    shim {}", p.display()),
+        None => {
+            println!("  FAIL  libundo.so not found; set UNDO_LIB or install it");
+            bad += 1;
+        }
+    }
+
+    if env::var_os("UNDO_HOOK").is_none() {
+        println!("  warn  shell hook not active in this shell (undo run still works)");
+    } else {
+        println!(
+            "  ok    shell hook active ({})",
+            env::var("UNDO_HOOK").unwrap_or_default()
+        );
+    }
+
+    if let Some(shim) = shim {
+        match canary_test(&shim) {
+            Ok(msg) => println!("  ok    {msg}"),
+            Err(msg) => {
+                println!("  FAIL  {msg}");
+                bad += 1;
+            }
+        }
+    }
+
+    if bad == 0 {
+        println!("\nall good");
+        0
+    } else {
+        println!("\n{bad} problem(s)");
+        1
+    }
+}
+
+/// Deletes and restores a real file, end to end, so the answer is not a guess.
+fn canary_test(shim: &Path) -> Result<String, String> {
+    let dir = env::temp_dir().join(format!("undo-doctor-{}", std::process::id()));
+    fs::create_dir_all(&dir).map_err(|e| format!("temp dir: {e}"))?;
+    let canary = dir.join("canary.txt");
+    fs::write(&canary, b"undo doctor canary\n").map_err(|e| format!("write canary: {e}"))?;
+
+    let s = sess::create(&format!("rm -f {}", canary.display()))
+        .map_err(|e| format!("create session: {e}"))?;
+    let status = Command::new("sh")
+        .arg("-c")
+        .arg(format!("rm -f '{}'", canary.display()))
+        .env("UNDO_SESSION", &s.dir)
+        .env("LD_PRELOAD", preload(shim))
+        .status()
+        .map_err(|e| format!("run canary: {e}"))?;
+    let _ = s.mark_done();
+
+    let result = (|| -> Result<String, String> {
+        if !status.success() {
+            return Err("the canary command failed".into());
+        }
+        let fresh = sess::get(&s.id).map_err(|e| format!("reload session: {e}"))?;
+        if fresh.entries.is_empty() {
+            return Err("the shim recorded nothing; is libundo.so loadable?".into());
+        }
+        if canary.exists() {
+            return Err("the canary was not deleted, so the test proves nothing".into());
+        }
+        let opts = Options {
+            force: false,
+            dry_run: false,
+            only: None,
+        };
+        let res =
+            restore::run(&fresh, Direction::Undo, &opts).map_err(|e| format!("restore: {e}"))?;
+        if res.done == 0 {
+            return Err("nothing was restored".into());
+        }
+        match fs::read(&canary) {
+            Ok(body) if body == b"undo doctor canary\n" => Ok(format!(
+                "captured and restored a canary ({} change(s))",
+                res.done
+            )),
+            Ok(_) => Err("the canary came back with different content".into()),
+            Err(e) => Err(format!("the canary did not come back: {e}")),
+        }
+    })();
+
+    let _ = s.remove();
+    let _ = fs::remove_dir_all(&dir);
+    result
+}
+
+// --------------------------------------------------------- interactive
+
+fn parse_selection(input: &str, max: usize) -> Result<Vec<bool>, String> {
+    let mut sel = vec![false; max];
+    for part in input.split(',') {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        let (lo, hi) = match part.find('-') {
+            Some(i) if i > 0 => (&part[..i], &part[i + 1..]),
+            _ => (part, part),
+        };
+        let a: usize = lo
+            .trim()
+            .parse()
+            .map_err(|_| format!("bad selection {part:?}"))?;
+        let b: usize = hi
+            .trim()
+            .parse()
+            .map_err(|_| format!("bad selection {part:?}"))?;
+        for n in a..=b {
+            if n < 1 || n > max {
+                return Err(format!("{n} is out of range 1-{max}"));
+            }
+            sel[n - 1] = true;
+        }
+    }
+    if !sel.iter().any(|&v| v) {
+        return Err("empty selection".into());
+    }
+    Ok(sel)
+}
+
+fn cmd_interactive(opts: &Options, yes: bool) -> i32 {
+    let all = match sess::list() {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("undo: {e}");
+            return 1;
+        }
+    };
+    let sessions: Vec<&Session> = all
+        .iter()
+        .filter(|s| !s.entries.is_empty())
+        .take(15)
+        .collect();
+    if sessions.is_empty() {
+        eprintln!("undo: nothing to undo");
+        return 1;
+    }
+    for (i, s) in sessions.iter().enumerate() {
+        let mark = if s.undone { "u" } else { " " };
+        println!(
+            "{:2} {} {}  {:3} changes  {}",
+            i + 1,
+            mark,
+            s.when(),
+            s.entries.len(),
+            truncate(&s.cmd, 55)
+        );
+    }
+
+    let choice = read_line("\nsession [1]: ");
+    let idx = if choice.is_empty() {
+        1
+    } else {
+        match choice.parse::<usize>() {
+            Ok(n) if n >= 1 && n <= sessions.len() => n,
+            _ => {
+                eprintln!("undo: invalid session number");
+                return 1;
+            }
+        }
+    };
+    let s = sessions[idx - 1];
+
+    let (dir, verb) = if s.undone {
+        println!("\nthis session is undone; selecting it will re-apply the changes");
+        (Direction::Redo, "re-apply")
+    } else {
+        (Direction::Undo, "revert")
+    };
+
+    println!("\n$ {}", s.cmd);
+    for (i, e) in s.entries.iter().enumerate() {
+        println!("  {:2}  {}", i + 1, e.describe());
+    }
+
+    let mut opts = opts.clone();
+    let sel = read_line(&format!("\nentries to {verb} (e.g. 1,3-5) [all]: "));
+    if !sel.is_empty() && !sel.eq_ignore_ascii_case("all") {
+        match parse_selection(&sel, s.entries.len()) {
+            Ok(only) => {
+                println!(
+                    "cherry-picking {} of {} entries (session state will not change)",
+                    only.iter().filter(|&&v| v).count(),
+                    s.entries.len()
+                );
+                opts.only = Some(only);
+            }
+            Err(e) => {
+                eprintln!("undo: {e}");
+                return 1;
+            }
+        }
+    }
+
+    if !opts.dry_run && !yes && !confirm(&format!("{verb}? [y/N] ")) {
+        println!("aborted");
+        return 0;
+    }
+    match restore::run(s, dir, &opts) {
+        Ok(res) => {
+            report(&res, &opts, dir);
+            0
+        }
+        Err(e) => {
+            eprintln!("undo: {e}");
+            1
+        }
+    }
+}
+
+// ---------------------------------------------------------------- misc
+
+fn confirm(prompt: &str) -> bool {
+    let answer = read_line(prompt).to_ascii_lowercase();
+    answer == "y" || answer == "yes"
+}
+
+fn read_line(prompt: &str) -> String {
+    print!("{prompt}");
+    let _ = io::stdout().flush();
+    let mut line = String::new();
+    let _ = io::stdin().lock().read_line(&mut line);
+    line.trim().to_string()
+}
+
+fn truncate(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    let kept: String = s.chars().take(max - 3).collect();
+    format!("{kept}...")
+}
+
+fn jstr(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+#[allow(dead_code)]
+fn human(n: u64) -> String {
+    util::human_bytes(n)
+}

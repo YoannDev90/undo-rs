@@ -1,0 +1,13 @@
+[package]
+name = "undo-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "undo"
+path = "src/main.rs"
+
+[dependencies]
+undo-core = { path = "../undo-core" }
+libc.workspace = true

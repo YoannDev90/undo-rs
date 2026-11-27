@@ -1,0 +1,12 @@
+[package]
+name = "undo-shim"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "undo"
+crate-type = ["cdylib"]
+
+[dependencies]
+libc.workspace = true

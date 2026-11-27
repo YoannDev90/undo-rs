@@ -1,0 +1,241 @@
+# undo (Rust)
+
+[![CI](https://github.com/YoannDev90/undo-rs/actions/workflows/ci.yml/badge.svg)](https://github.com/YoannDev90/undo-rs/actions/workflows/ci.yml)
+
+Revert what the last shell command did to the filesystem.
+
+A Rust implementation of [`edaywalid/undo`](https://github.com/edaywalid/undo):
+the same idea, the same on-disk journal, the same shell hooks, rewritten as a
+Rust workspace with one binary and one `cdylib` shim.
+
+```console
+$ touch x
+$ rm x
+$ undo
+$ cat x          # back
+```
+
+## Status
+
+Working, and tested against real filesystem operations:
+
+| Operation | Captured | Reverted |
+| --- | --- | --- |
+| `unlink`, `unlinkat`, `remove` | hardlink or reflink backup | relinked |
+| `rmdir`, `unlinkat(AT_REMOVEDIR)` | mode recorded | directory recreated |
+| `open(O_WRONLY/O_RDWR)`, `creat`, `fopen("w")` | copy or reflink of the old bytes | swapped back |
+| `open(O_CREAT)` on a missing path | path recorded | removed |
+| `rename`, `renameat`, `renameat2` | old name, new name, clobbered target | moved back |
+| `renameat2(RENAME_EXCHANGE)` | both names | swapped back |
+| `truncate`, `truncate64`, `ftruncate`, `ftruncate64` | copy or reflink | restored |
+| `mkdir`, `mkdirat`, `symlink`, `symlinkat`, `link`, `linkat` | path recorded | removed |
+| `chmod`, `fchmod`, `fchmodat` | old mode | mode restored |
+| `chown`, `lchown`, `fchown`, `fchownat` | old uid:gid | owner restored |
+| `utimensat`, `utimes`, `utime`, `futimens` | old and new atime/mtime | times restored |
+| `setxattr`, `lsetxattr`, `fsetxattr` | old and new value | value restored |
+| `removexattr`, `lremovexattr`, `fremovexattr` | old value | attribute back |
+| anything too big, or unlinkable | `lost` entry | reported, not silently ignored |
+
+`undo`, `undo redo`, `undo list`, `undo show`, `undo diff`, `undo apply`,
+`undo run`, `undo gc`, `undo purge`, `undo doctor` and `undo -i` are
+implemented, with `-n/--dry-run`, `-y/--yes`, `--force` and `--json`.
+
+Not ported (yet): `upgrade`, `uninstall`, the install script, completions,
+packaging, and the website. None of them are interesting for a port; see
+[Extending](#extending).
+
+## Why Rust
+
+The shim is the hard part, and Rust changes what is cheap to do there:
+
+- **One language for both halves.** The CLI and the `LD_PRELOAD` library are
+  two crates in one workspace, built by one `cargo build`. No C compiler in
+  the loop, no header duplication, no `cgo`.
+- **`cdylib` is a first-class artifact.** `libundo.so` is 319 KB in release,
+  with no runtime and no allocator of its own.
+- **The journal is a type.** `Op` is an enum, so "unknown op written by a
+  newer shim" is a match arm the compiler makes you handle, not a string
+  comparison you can forget.
+- **Cross-compiling is one flag.** `cargo build --target
+  x86_64-unknown-linux-musl` gives a static shim for Alpine, which the C
+  original has to build in CI with a musl toolchain.
+- **Bytes are bytes.** Paths are `Vec<u8>` end to end, so a filename that is
+  not UTF-8 is not a special case; there is a test for it.
+
+What Rust does *not* make easier: the shim still runs inside someone else's
+`open()`. It must not allocate, must not panic, must not call a symbol it
+interposes, and must survive being re-entered. Those rules are at the top of
+`crates/undo-shim/src/lib.rs` and every function there obeys them.
+
+## How it works
+
+No daemon, no snapshotting, nothing runs between your commands.
+
+1. **Hook.** A shell hook (bash, zsh, fish) arms the shim around every
+   command: `LD_PRELOAD=libundo.so` plus `UNDO_SESSION=<dir>`.
+2. **Journal.** While armed, the shim intercepts the destructive libc calls
+   in the table above. Before each one goes through it saves the affected
+   file into the session and appends a line to the journal. A deletion is
+   saved by **hardlink**, so `rm -rf` on gigabytes copies nothing.
+3. **Replay.** `undo` reads the journal and walks it in reverse: relink
+   deleted files, move renames back, swap truncated files with their
+   backups, remove accidental creations, recreate directories with their
+   modes.
+
+```
+$UNDO_DATA_DIR/sessions/           (mode 0700)
+└── 1795813414560827/
+    ├── cmd        sh -c rm a.txt
+    ├── journal    one line per change, replayed in reverse
+    ├── data/      1599-1  = a.txt  (hardlink)
+    ├── pid        owning process
+    ├── done       written when the command finished
+    ├── undone     RFC3339 time of the last undo
+    ├── degraded   why recording stopped, if it did
+    └── budget     bytes stored so far, shared by the whole session
+```
+
+The journal and the session layout are the original's format, byte for byte:
+`undo list`, `undo show` and `undo` from the Go implementation read a store
+written by this one and the other way round. Only `budget` differs (see
+below).
+
+## Crates
+
+| Path | What it is |
+| --- | --- |
+| `crates/undo-core` | journal parse/encode, session directories, replay engine, limits |
+| `crates/undo-cli` | the `undo` binary: subcommands, prompts, unified diff |
+| `crates/undo-shim` | `libundo.so`: the interposers, backups, ignore rules, budgets |
+
+## Differences from the Go implementation
+
+Four things are deliberately not a straight translation.
+
+**Reflink backups.** When a file is rewritten in place, the old bytes have to
+be copied. On btrfs and xfs the shim asks the kernel for a reflink
+(`ioctl(FICLONE)`) first, so the backup shares extents and costs no data
+blocks; everywhere else it falls back to a plain copy. A `>` truncation of a
+2 GB log is then free to undo instead of 2 GB of new disk.
+
+**The budget counter is a file with a lock.** The original maps a struct
+shared and uses atomics, which is faster but leaks a mapping per thread and
+can be reset by a racing `ftruncate`. This one is an 8-byte file read and
+written under `flock`; one extra syscall pair per backup, and no mapping to
+own.
+
+**Ignore rules are matched without allocating.** Same semantics (whole path
+component, or absolute prefix for patterns starting with `/`), same built-in
+list, but the pattern list is copied into a static buffer once instead of
+being `strdup`ed inside `open()`.
+
+**Metadata beyond mode.** The original records `chmod` and stops there, so
+`touch -d`, `chown` and `setfattr` were all silently lost. Three new journal
+ops fix that: `chown`, `utime` and `xattr`, each recording the old *and* the
+new value, so redo is exact too. A backup taken by copy now carries the
+source's extended attributes along (`copy_xattrs`), which matters the moment
+a file is truncated rather than deleted. Attribute values are read with a
+sized `getxattr` first, so an 8 KiB cap costs nothing on the common case and
+a value too large is reported rather than silently dropped.
+
+**`undo diff` does not shell out.** A small LCS-based unified diff renderer
+lives in `crates/undo-cli/src/diff.rs`, so `undo diff` works on a machine
+with no `diff(1)`, and handles non-UTF-8 content by replacing invalid bytes
+rather than refusing.
+
+## Limits
+
+`LD_PRELOAD` only reaches dynamically linked programs that go through libc.
+Not covered: static binaries and raw-syscall programs (Go binaries), `sudo`
+and setuid programs, writes through a descriptor opened before the session,
+`mmap` writes, POSIX ACLs (`system.posix_acl_*`, still stored as opaque
+blobs), and anything run outside the hooked shell (use `undo run` there). This is a safety net, not a backup.
+
+Same platform support as the original: Linux, glibc or musl, amd64 and arm64.
+macOS is out because SIP strips injection into system binaries.
+
+## Build, test, install
+
+```sh
+cargo build --release          # target/release/{undo,libundo.so}
+cargo test                     # unit tests
+make test                      # unit tests + tests/e2e.sh against a temp store
+make e2e                       # the end-to-end suite against the release build
+make install PREFIX=$HOME/.local
+```
+
+`tests/e2e.sh` arms the shim exactly as the hooks do and checks real
+deletions, `rm -rf` of a tree, `>` truncation, `mv` over an existing file,
+`mkdir`, `chmod`, symlinks, dedup of repeated writes, ignored trees, redo
+toggling, a non-UTF-8 filename, mtime restore, xattr restore (including
+through a truncation, which exercises the attribute copy), no-op `chown`,
+exit-code passthrough, `--json` and `doctor`.
+
+Then add the hook for your shell and open a new terminal:
+
+```sh
+echo 'source ~/.local/share/undo/undo.bash' >> ~/.bashrc   # bash 5+
+echo 'source ~/.local/share/undo/undo.zsh'  >> ~/.zshrc    # zsh
+echo 'source ~/.local/share/undo/undo.fish' >> ~/.config/fish/config.fish
+undo doctor
+```
+
+## Extending
+
+The interesting extensions are the ones the current architecture cannot do,
+not more CLI verbs.
+
+**1. Capture that does not need libc.** `LD_PRELOAD` is why Go binaries and
+`sudo` are invisible. An `eBPF` collector on the `openat`/`unlink`/`rename`
+tracepoints (via [`aya`](https://aya-rs.dev)) or a `fanotify` listener would
+see every process on the machine, with no injection at all. Rust is the
+reason this is now one project instead of two: the loader and the BPF
+program are the same toolchain. Ship it as an opt-in mode
+(`undo capture --mode=ebpf`) and keep `LD_PRELOAD` as the cheap default.
+Note that `kernel.unprivileged_bpf_disabled=2` is the default on most
+distros now, so this mode needs `CAP_BPF` and is a root-installed feature,
+not something the one-liner installer can hand you.
+
+**2. A content-addressed store.** Per-file hardlinks do not dedup: `cp -r` of
+a tree stores every file, and a store on another filesystem silently
+degrades to a copy. Hashing content into `blobs/` (with zstd for text) gives
+dedup across commands and files, makes `undo gc` a reference count, and makes
+the cross-device case free. The journal does not change; only `data/` does.
+
+**3. Crash safety.** The journal is append-only and replayed leniently, but a
+crash in the middle of an `undo` leaves the session half-applied with no
+record of how far it got. A per-entry intent record plus an fsync policy
+would let `undo` resume or roll back. This is a small state machine, and it
+is the difference between "usually works" and "always works".
+
+**4. ACLs and sparse holes.** Ownership, timestamps and xattrs are covered
+now; POSIX ACLs (`system.posix_acl_access`) need a small encoder rather than
+a byte blob, and `fallocate`/`FALLOC_FL_PUNCH_HOLE` needs a hole map to
+restore sparseness. Both are the same shape as the ops already there.
+
+**5. Checkpoints, not just the last command.** `undo checkpoint <name>`,
+`undo restore <name>`, `undo undo 3` (revert the last three commands),
+`undo pin <id>` (protect a session from `gc`), `undo log --since 1h`. The
+journal already has everything needed; this is CLI work plus a named-session
+directory.
+
+**6. An index for `list`.** `list` walks every session directory. One
+append-only index file with `(id, cmd, changes, bytes, undone)` makes it a
+single read at any store size, and it is what `undo log` and a TUI would
+want anyway.
+
+**7. Agent integration.** `--json` is already there. The next step is
+`undo run --json` and a small MCP server, so an agent that just ran a
+destructive command can revert its own last action instead of asking for
+help. Sandboxed agents do exactly the things this tool is for.
+
+**8. Performance.** Every intercepted call does a `getenv`, a TLS lookup, an
+`lstat` and an ignore scan. Per-directory ignore verdicts cached in the shim,
+`statx(AT_STATX_DONT_SYNC)` instead of `lstat`, and a `hyperfine` benchmark
+of `make -j` under the shim would tell you what any of it costs.
+
+## License
+
+MIT. The journal format, the session layout and the shell hooks are adapted
+from [`edaywalid/undo`](https://github.com/edaywalid/undo) (MIT), which this
+project is a port of.

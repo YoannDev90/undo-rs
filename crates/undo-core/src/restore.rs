@@ -1,0 +1,463 @@
+//! Replays a session journal in either direction.
+//!
+//! The journal is bidirectional: undo walks it newest-first putting backups
+//! back, redo walks it oldest-first re-applying the command's effect. Both
+//! directions preserve data -- files are swapped with, or parked in, the
+//! session store, never deleted -- so a session toggles between undone and
+//! applied as many times as you like.
+
+use std::ffi::{CString, OsStr, c_void};
+use std::fs;
+use std::io;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+
+use crate::journal::Op;
+use crate::session::Session;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Direction {
+    Undo,
+    Redo,
+}
+
+#[derive(Default, Clone, Debug)]
+pub struct Options {
+    pub dry_run: bool,
+    /// Clobber files that changed after the session was recorded.
+    pub force: bool,
+    /// Journal indices to touch; None means all of them.
+    pub only: Option<Vec<bool>>,
+}
+
+#[derive(Default, Debug)]
+pub struct Outcome {
+    pub done: usize,
+    pub skipped: Vec<String>,
+    pub actions: Vec<String>,
+}
+
+#[derive(PartialEq, Eq, Debug)]
+enum Step {
+    /// The change was replayed (or would have been, on a dry run).
+    Applied,
+    /// Nothing to do: the world is already in the target state.
+    Nothing,
+    /// Refused or impossible; `Outcome::skipped` says why.
+    Skipped,
+}
+
+fn exists(path: &Path) -> bool {
+    path.symlink_metadata().is_ok()
+}
+
+/// Renames src onto dst, copying across filesystems when the store lives on
+/// a different device than the touched path.
+fn move_any(src: &Path, dst: &Path) -> io::Result<()> {
+    if let Some(parent) = dst.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    if fs::rename(src, dst).is_ok() {
+        return Ok(());
+    }
+    let meta = fs::metadata(src)?;
+    fs::copy(src, dst)?;
+    fs::set_permissions(dst, fs::Permissions::from_mode(meta.mode() & 0o7777))?;
+    set_times(dst, &meta);
+    fs::remove_file(src)
+}
+
+fn set_times(path: &Path, meta: &fs::Metadata) {
+    let Ok(c) = CString::new(path.as_os_str().as_encoded_bytes()) else {
+        return;
+    };
+    let times = [
+        libc::timespec {
+            tv_sec: meta.atime(),
+            tv_nsec: meta.atime_nsec(),
+        },
+        libc::timespec {
+            tv_sec: meta.mtime(),
+            tv_nsec: meta.mtime_nsec(),
+        },
+    ];
+    unsafe {
+        libc::utimensat(libc::AT_FDCWD, c.as_ptr(), times.as_ptr(), 0);
+    }
+}
+
+/// Exchanges the contents of a and b, tolerating one side being absent.
+fn swap_any(a: &Path, b: &Path) -> io::Result<()> {
+    match (exists(a), exists(b)) {
+        (false, false) => Err(io::Error::other(format!(
+            "both {} and its backup are gone",
+            a.display()
+        ))),
+        (false, true) => move_any(b, a),
+        (true, false) => move_any(a, b),
+        (true, true) => {
+            let tmp = PathBuf::from(format!("{}.undo-swap", a.display()));
+            fs::rename(a, &tmp)?;
+            if let Err(e) = move_any(b, a) {
+                let _ = fs::rename(&tmp, a);
+                return Err(e);
+            }
+            move_any(&tmp, b)
+        }
+    }
+}
+
+/// Where undo parks things it removes (created files, forced directory
+/// deletions), keyed by journal index.
+fn slot(s: &Session, i: usize) -> PathBuf {
+    s.dir.join("data").join(format!("undo-{i}"))
+}
+
+fn parse_mode(bytes: &[u8]) -> Option<u32> {
+    u32::from_str_radix(std::str::from_utf8(bytes).ok()?.trim(), 8).ok()
+}
+
+fn cpath(p: &Path) -> io::Result<CString> {
+    CString::new(p.as_os_str().as_encoded_bytes())
+        .map_err(|_| io::Error::other("path contains a NUL byte"))
+}
+
+fn parse_ids(spec: &[u8]) -> Option<(u32, u32)> {
+    let (uid, gid) = std::str::from_utf8(spec).ok()?.split_once(':')?;
+    Some((uid.trim().parse().ok()?, gid.trim().parse().ok()?))
+}
+
+fn parse_ts(spec: &[u8]) -> Option<libc::timespec> {
+    let s = std::str::from_utf8(spec).ok()?;
+    let (sec, nsec) = s.split_once('.').unwrap_or((s, "0"));
+    Some(libc::timespec {
+        tv_sec: sec.trim().parse().ok()?,
+        tv_nsec: nsec.trim().parse().ok()?,
+    })
+}
+
+/// Installs the recorded attribute value, or removes the attribute when the
+/// journal says it did not exist.
+fn apply_xattr(path: &Path, name: &[u8], bak: &[u8]) -> io::Result<()> {
+    let c = cpath(path)?;
+    let cname = CString::new(name).map_err(|_| io::Error::other("xattr name has a NUL byte"))?;
+    if bak.is_empty() || bak == b"-" {
+        if unsafe { libc::lremovexattr(c.as_ptr(), cname.as_ptr()) } == 0 {
+            return Ok(());
+        }
+        let e = io::Error::last_os_error();
+        return match e.raw_os_error() {
+            Some(libc::ENODATA) => Ok(()),
+            _ => Err(e),
+        };
+    }
+    let value = fs::read(Path::new(OsStr::from_bytes(bak)))?;
+    let rc = unsafe {
+        libc::lsetxattr(
+            c.as_ptr(),
+            cname.as_ptr(),
+            value.as_ptr() as *const c_void,
+            value.len(),
+            0,
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+pub fn run(s: &Session, dir: Direction, opts: &Options) -> io::Result<Outcome> {
+    let mut out = Outcome::default();
+    let indices: Vec<usize> = if dir == Direction::Undo {
+        (0..s.entries.len()).rev().collect()
+    } else {
+        (0..s.entries.len()).collect()
+    };
+    for i in indices {
+        if let Some(only) = &opts.only {
+            if !only.get(i).copied().unwrap_or(false) {
+                continue;
+            }
+        }
+        if apply_one(s, i, dir, opts, &mut out)? == Step::Applied && !opts.dry_run {
+            out.done += 1;
+        }
+    }
+    // Selective replays leave the session state alone: the journal stays
+    // consistent either way, and full undo/redo still works.
+    if !opts.dry_run && opts.only.is_none() && out.done > 0 {
+        if dir == Direction::Undo {
+            s.mark_undone()?;
+        } else {
+            s.clear_undone()?;
+        }
+    }
+    Ok(out)
+}
+
+fn apply_one(
+    s: &Session,
+    i: usize,
+    dir: Direction,
+    opts: &Options,
+    out: &mut Outcome,
+) -> io::Result<Step> {
+    let e = &s.entries[i];
+    let undo = dir == Direction::Undo;
+    let verb = if undo { "revert" } else { "redo" };
+
+    macro_rules! skip {
+        ($why:expr) => {{
+            out.skipped.push(format!("{}: {}", e.describe(), $why));
+            return Ok(Step::Skipped);
+        }};
+    }
+    macro_rules! nothing {
+        () => {
+            return Ok(Step::Nothing)
+        };
+    }
+    macro_rules! act {
+        () => {{
+            if opts.dry_run {
+                out.actions
+                    .push(format!("would {}: {}", verb, e.describe()));
+                return Ok(Step::Nothing);
+            }
+        }};
+    }
+
+    let p = |n: usize| e.path(n).unwrap_or(Path::new(""));
+
+    match e.op {
+        Op::Create => {
+            if undo {
+                if !exists(p(0)) {
+                    nothing!();
+                }
+                act!();
+                move_any(p(0), &slot(s, i))?;
+            } else {
+                if exists(p(0)) {
+                    nothing!();
+                }
+                let saved = slot(s, i);
+                if !exists(&saved) {
+                    skip!("no saved copy to restore");
+                }
+                act!();
+                move_any(&saved, p(0))?;
+            }
+        }
+
+        Op::Unlink => {
+            if undo {
+                if exists(p(0)) && !opts.force {
+                    skip!("path exists again, use --force to overwrite");
+                }
+                act!();
+                if exists(p(0)) {
+                    let _ = fs::remove_file(p(0));
+                }
+                move_any(p(1), p(0))?;
+            } else {
+                if !exists(p(0)) {
+                    nothing!();
+                }
+                act!();
+                move_any(p(0), p(1))?;
+            }
+        }
+
+        Op::Rmlink => {
+            if undo {
+                if exists(p(0)) && !opts.force {
+                    skip!("path exists again, use --force to overwrite");
+                }
+                act!();
+                let _ = fs::remove_file(p(0));
+                std::os::unix::fs::symlink(p(1), p(0))?;
+            } else {
+                if !exists(p(0)) {
+                    nothing!();
+                }
+                act!();
+                fs::remove_file(p(0))?;
+            }
+        }
+
+        // symmetric: swap the on-disk file with the backup
+        Op::Mod => {
+            act!();
+            swap_any(p(0), p(1))?;
+        }
+
+        Op::Rename => {
+            let (old, new) = (p(0), p(1));
+            let has_bak = !e.field(2).is_empty() && e.field(2) != b"-";
+            if undo {
+                if exists(old) && !opts.force {
+                    skip!("original path occupied, use --force to overwrite");
+                }
+                if !exists(new) {
+                    skip!("moved file is gone");
+                }
+                act!();
+                if exists(old) {
+                    let _ = fs::remove_file(old);
+                }
+                move_any(new, old)?;
+                if has_bak {
+                    move_any(p(2), new)?;
+                }
+            } else {
+                if !exists(old) {
+                    skip!("file to move is gone");
+                }
+                if exists(new) && !has_bak && !opts.force {
+                    skip!("target occupied, use --force to overwrite");
+                }
+                act!();
+                if exists(new) {
+                    if has_bak {
+                        move_any(new, p(2))?;
+                    } else {
+                        fs::remove_file(new)?;
+                    }
+                }
+                move_any(old, new)?;
+            }
+        }
+
+        Op::Exchange => {
+            if !exists(p(0)) || !exists(p(1)) {
+                skip!("one side is gone");
+            }
+            act!();
+            swap_any(p(0), p(1))?;
+        }
+
+        Op::Mkdir => {
+            if undo {
+                if !exists(p(0)) {
+                    nothing!();
+                }
+                act!();
+                match fs::remove_dir(p(0)) {
+                    Ok(()) => {}
+                    Err(_) if !opts.force => {
+                        skip!("directory not empty, use --force to move it aside");
+                    }
+                    Err(_) => fs::rename(p(0), slot(s, i))?,
+                }
+            } else {
+                if exists(p(0)) {
+                    nothing!();
+                }
+                act!();
+                let saved = slot(s, i);
+                if exists(&saved) {
+                    fs::rename(&saved, p(0))?;
+                } else {
+                    fs::create_dir(p(0))?;
+                }
+            }
+        }
+
+        Op::Rmdir => {
+            if undo {
+                if exists(p(0)) {
+                    nothing!();
+                }
+                act!();
+                let mode = parse_mode(e.field(1)).unwrap_or(0o755);
+                fs::create_dir_all(p(0))?;
+                fs::set_permissions(p(0), fs::Permissions::from_mode(mode))?;
+            } else {
+                if !exists(p(0)) {
+                    nothing!();
+                }
+                act!();
+                if fs::remove_dir(p(0)).is_err() {
+                    skip!("directory not empty");
+                }
+            }
+        }
+
+        Op::Chmod => {
+            if !exists(p(0)) {
+                nothing!();
+            }
+            let target = if undo { e.field(1) } else { e.field(2) };
+            let Some(mode) = parse_mode(target) else {
+                skip!("bad mode in journal");
+            };
+            act!();
+            fs::set_permissions(p(0), fs::Permissions::from_mode(mode))?;
+        }
+
+        Op::Chown => {
+            if !exists(p(0)) {
+                nothing!();
+            }
+            let spec = if undo { e.field(1) } else { e.field(2) };
+            let Some((uid, gid)) = parse_ids(spec) else {
+                skip!("bad owner in journal");
+            };
+            act!();
+            let c = cpath(p(0))?;
+            if unsafe { libc::lchown(c.as_ptr(), uid, gid) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+
+        Op::Utime => {
+            if !exists(p(0)) {
+                nothing!();
+            }
+            let (a, m) = if undo {
+                (e.field(1), e.field(2))
+            } else {
+                (e.field(3), e.field(4))
+            };
+            let (Some(atime), Some(mtime)) = (parse_ts(a), parse_ts(m)) else {
+                skip!("bad times in journal");
+            };
+            act!();
+            let c = cpath(p(0))?;
+            let times = [atime, mtime];
+            let rc = unsafe {
+                libc::utimensat(
+                    libc::AT_FDCWD,
+                    c.as_ptr(),
+                    times.as_ptr(),
+                    libc::AT_SYMLINK_NOFOLLOW,
+                )
+            };
+            if rc != 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+
+        Op::Xattr => {
+            if !exists(p(0)) {
+                nothing!();
+            }
+            let bak = if undo { e.field(2) } else { e.field(3) };
+            act!();
+            apply_xattr(p(0), e.field(1), bak)?;
+        }
+
+        Op::Lost => {
+            if undo {
+                skip!("the shim could not save a backup (too big or unlinkable)");
+            }
+            nothing!();
+        }
+
+        Op::Other(_) => skip!("unknown journal op"),
+    }
+    Ok(Step::Applied)
+}
