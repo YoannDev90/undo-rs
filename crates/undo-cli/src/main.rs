@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use undo_core::checkpoint;
 use undo_core::config;
 use undo_core::restore::{self, Direction, Options, Outcome};
 use undo_core::session::{self as sess, Session};
@@ -32,6 +33,12 @@ usage:
   undo log [--since 1h] [--limit N]
                           list recent commands, oldest first out
   undo show [id]          show what a session changed
+  undo checkpoint <name> [id]
+                          name the state before a session
+  undo checkpoints        list named checkpoints
+  undo restore <name>     go back to a checkpoint
+  undo uncheckpoint <name>
+                          forget a checkpoint
   undo pin [id]           keep a session out of `undo gc`
   undo unpin [id]         release it again
   undo undo <N>           revert the last N commands, newest first
@@ -107,6 +114,10 @@ fn main() -> ExitCode {
         "unpin" => cmd_pin(&args[1..], false),
         "undo" => cmd_undo_many(&args[1..], &opts, yes),
         "show" => cmd_show(&args[1..], json),
+        "checkpoint" => cmd_checkpoint(&args[1..]),
+        "checkpoints" => cmd_checkpoints(),
+        "uncheckpoint" => cmd_uncheckpoint(&args[1..]),
+        "restore" => cmd_restore(&args[1..], &opts, yes),
         "diff" => cmd_diff(&args[1..]),
         "gc" => cmd_gc(args.get(1).map(String::as_str) == Some("--auto")),
         "purge" => cmd_purge(yes, opts.force),
@@ -468,9 +479,150 @@ fn cmd_pin(args: &[String], pin: bool) -> i32 {
     }
 }
 
-/// `undo undo <n>`: revert the last `n` commands, newest first. Confirms
-/// once, checks every session is finished before touching anything, and
-/// stops at the first replay error.
+/// `undo checkpoint <name> [id]`: name the state before a session. The
+/// session is protected from `gc` for as long as the checkpoint exists.
+fn cmd_checkpoint(args: &[String]) -> i32 {
+    let Some(name) = args.first() else {
+        eprintln!("undo: usage: undo checkpoint <name> [id]");
+        return 2;
+    };
+    if args.len() > 2 {
+        eprintln!("undo: checkpoint takes a name and at most one id");
+        return 2;
+    }
+    if !checkpoint::valid_name(name) {
+        eprintln!("undo: invalid checkpoint name {name:?}");
+        return 2;
+    }
+    let s = match args.get(1) {
+        Some(id) => match sess::get(id) {
+            Ok(s) => s,
+            Err(_) => {
+                eprintln!("undo: no such session {id:?}");
+                return 1;
+            }
+        },
+        None => match sess::latest() {
+            Ok(s) => s,
+            Err(_) => {
+                eprintln!("undo: nothing to checkpoint");
+                return 1;
+            }
+        },
+    };
+    match checkpoint::create(name, &s.id) {
+        Ok(()) => {
+            println!(
+                "checkpoint {name:?} -> {}  ($ {}, {})",
+                s.short_id(),
+                s.cmd,
+                changes(s.entries.len())
+            );
+            0
+        }
+        Err(e) => {
+            eprintln!("undo: {e}");
+            1
+        }
+    }
+}
+
+fn cmd_checkpoints() -> i32 {
+    let all = match checkpoint::list() {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("undo: {e}");
+            return 1;
+        }
+    };
+    if all.is_empty() {
+        println!("no checkpoints");
+        return 0;
+    }
+    for c in all {
+        match sess::get(&c.id) {
+            Ok(s) => println!(
+                "{:<20}  {}  {}  {}  {}",
+                c.name,
+                s.short_id(),
+                s.when(),
+                changes(s.entries.len()),
+                truncate(&s.cmd, 50)
+            ),
+            Err(_) => println!("{:<20}  {}  (session is gone)", c.name, c.id),
+        }
+    }
+    0
+}
+
+fn cmd_uncheckpoint(args: &[String]) -> i32 {
+    let Some(name) = args.first() else {
+        eprintln!("undo: usage: undo uncheckpoint <name>");
+        return 2;
+    };
+    if args.len() > 1 {
+        eprintln!("undo: uncheckpoint takes one name");
+        return 2;
+    }
+    match checkpoint::get(name) {
+        Err(_) => {
+            eprintln!("undo: no such checkpoint {name:?}");
+            1
+        }
+        Ok(_) => match checkpoint::remove(name) {
+            Ok(()) => {
+                println!("removed checkpoint {name:?}");
+                0
+            }
+            Err(e) => {
+                eprintln!("undo: {e}");
+                1
+            }
+        },
+    }
+}
+
+/// `undo restore <name>`: go back to the state the checkpoint names. That
+/// means undoing the checkpointed command and every newer command still
+/// applied, newest first.
+fn cmd_restore(args: &[String], opts: &Options, yes: bool) -> i32 {
+    let Some(name) = args.first() else {
+        eprintln!("undo: usage: undo restore <name>");
+        return 2;
+    };
+    if args.len() > 1 {
+        eprintln!("undo: restore takes one checkpoint name");
+        return 2;
+    }
+    let c = match checkpoint::get(name) {
+        Ok(c) => c,
+        Err(_) => {
+            eprintln!("undo: no such checkpoint {name:?}");
+            return 1;
+        }
+    };
+    if !sess::root().join(&c.id).is_dir() {
+        eprintln!("undo: checkpoint {name:?} points at a session that is gone");
+        return 1;
+    }
+    let targets: Vec<Session> = match sess::list() {
+        Ok(all) => all
+            .into_iter()
+            .filter(|s| s.id.as_str() >= c.id.as_str() && !s.entries.is_empty() && !s.undone)
+            .collect(),
+        Err(e) => {
+            eprintln!("undo: {e}");
+            return 1;
+        }
+    };
+    if targets.is_empty() {
+        println!("already at checkpoint {name:?}");
+        return 0;
+    }
+    revert_many(targets, opts, yes)
+}
+
+/// `undo undo <n>`: revert the last `n` commands, newest first.
 fn cmd_undo_many(args: &[String], opts: &Options, yes: bool) -> i32 {
     let n = match args.first().and_then(|a| a.parse::<usize>().ok()) {
         Some(n) if n > 0 => n,
@@ -494,6 +646,12 @@ fn cmd_undo_many(args: &[String], opts: &Options, yes: bool) -> i32 {
         eprintln!("undo: nothing to undo");
         return 1;
     }
+    revert_many(sessions, opts, yes)
+}
+
+/// Reverts a list of sessions in order. Confirms once, checks every session
+/// is finished before touching anything, and stops at the first error.
+fn revert_many(sessions: Vec<Session>, opts: &Options, yes: bool) -> i32 {
     for s in &sessions {
         if s.live() && !opts.force {
             eprintln!(
@@ -674,7 +832,9 @@ fn cmd_diff(args: &[String]) -> i32 {
 
 fn cmd_gc(auto: bool) -> i32 {
     let limits = config::limits();
-    match sess::gc(limits.keep, limits.max_store) {
+    let _ = checkpoint::prune();
+    let protect = checkpoint::referenced().unwrap_or_default();
+    match sess::gc(limits.keep, limits.max_store, &protect) {
         Ok(n) => {
             if !auto {
                 println!("removed {n} session(s)");
@@ -726,6 +886,11 @@ fn cmd_purge(yes: bool, force: bool) -> i32 {
         }
     }
     println!("purged {removed} session(s)");
+    if let Ok(dropped) = checkpoint::prune() {
+        if dropped > 0 {
+            println!("cleared {dropped} checkpoint(s)");
+        }
+    }
     0
 }
 
@@ -772,10 +937,25 @@ fn preload(shim: &Path) -> OsString {
 }
 
 fn cmd_run(args: &[String]) -> i32 {
-    let args = match args.first() {
-        Some(first) if first == "--" => &args[1..],
-        _ => args,
-    };
+    let mut json = false;
+    let mut args = args;
+    loop {
+        match args.first().map(String::as_str) {
+            Some("--json") => {
+                json = true;
+                args = &args[1..];
+            }
+            Some("-h") | Some("--help") => {
+                print!("{USAGE}");
+                return 0;
+            }
+            Some("--") => {
+                args = &args[1..];
+                break;
+            }
+            _ => break,
+        }
+    }
     if args.is_empty() {
         eprintln!("undo: run needs a command: undo run -- <cmd> [args...]");
         return 2;
@@ -809,12 +989,31 @@ fn cmd_run(args: &[String]) -> i32 {
     };
 
     match sess::get(&s.id) {
-        Ok(fresh) if !fresh.entries.is_empty() => eprintln!(
-            "undo: captured {} change(s), run 'undo' to revert",
-            fresh.entries.len()
-        ),
+        Ok(fresh) if !fresh.entries.is_empty() => {
+            if json {
+                println!(
+                    "{{\"id\":{},\"command\":{},\"changes\":{},\"bytes\":{},\"exit\":{}}}",
+                    jstr(&fresh.id),
+                    jstr(&fresh.cmd),
+                    fresh.entries.len(),
+                    fresh.size(),
+                    code
+                );
+            } else {
+                eprintln!(
+                    "undo: captured {}, run 'undo' to revert",
+                    changes(fresh.entries.len())
+                );
+            }
+        }
         _ => {
             let _ = s.remove();
+            if json {
+                println!(
+                    "{{\"id\":null,\"command\":{},\"changes\":0,\"exit\":{code}}}",
+                    jstr(&s.cmd)
+                );
+            }
         }
     }
     code

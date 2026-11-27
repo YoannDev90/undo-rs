@@ -22,6 +22,8 @@ $ undo undo 3                 # revert the last three commands, newest first
 $ undo log --since 2h         # what changed this afternoon
 $ undo pin 1795813414560827   # keep this session out of `undo gc`
 $ undo unpin 1795813414560827
+$ undo checkpoint before-cleanup   # name the state before the last command
+$ undo restore before-cleanup      # go back to it, undoing newer commands too
 ```
 
 ## Status
@@ -47,8 +49,10 @@ Working, and tested against real filesystem operations:
 
 `undo`, `undo redo`, `undo list`, `undo log`, `undo show`, `undo diff`,
 `undo apply`, `undo run`, `undo gc`, `undo purge`, `undo pin`, `undo unpin`,
-`undo undo <N>`, `undo doctor` and `undo -i` are implemented, with
-`-n/--dry-run`, `-y/--yes`, `--force` and `--json`.
+`undo undo <N>`, `undo checkpoint`, `undo checkpoints`, `undo restore`,
+`undo uncheckpoint`, `undo doctor` and `undo -i` are implemented, with
+`-n/--dry-run`, `-y/--yes`, `--force` and `--json`. `undo run --json`
+prints one JSON line describing the capture, for scripts and agents.
 
 Not ported (yet): `upgrade`, `uninstall`, the install script, completions,
 packaging, and the website. None of them are interesting for a port; see
@@ -104,12 +108,15 @@ $UNDO_DATA_DIR/sessions/           (mode 0700)
     ├── pinned     marker: `undo gc` leaves this session alone
     ├── degraded   why recording stopped, if it did
     └── budget     bytes stored so far, shared by the whole session
+
+$UNDO_DATA_DIR/checkpoints/        (mode 0700)
+└── before-cleanup                 session id named by `undo checkpoint`
 ```
 
 The journal and the session layout are the original's format, byte for byte:
 `undo list`, `undo show` and `undo` from the Go implementation read a store
 written by this one and the other way round. Only `budget` differs (see
-below).
+below), and `checkpoints/` is ours: the Go CLI does not look at it.
 
 ## Crates
 
@@ -225,20 +232,23 @@ now; POSIX ACLs (`system.posix_acl_access`) need a small encoder rather than
 a byte blob, and `fallocate`/`FALLOC_FL_PUNCH_HOLE` needs a hole map to
 restore sparseness. Both are the same shape as the ops already there.
 
-**5. Named checkpoints.** `undo undo <n>`, `undo pin` and `undo log --since`
-are in. What is still missing is naming a point in time (`undo checkpoint
-<name>`, `undo restore <name>`), so a session survives by name instead of by
-id. The journal already has everything needed; this is CLI work plus a small
-`checkpoints/` directory.
+**5. Named checkpoints.** In: `undo checkpoint <name> [id]` writes the
+session id into `checkpoints/<name>`, `undo restore <name>` undoes that
+session and every newer command still applied, and `undo gc` keeps
+checkpointed sessions. What is left is a policy for checkpoints themselves:
+an expiry, or a `undo checkpoint --list --json` for scripts.
 
 **6. An index for `list` and `log`.** Both walk every session directory. One
 append-only index file with `(id, cmd, changes, bytes, undone)` makes it a
 single read at any store size, and it is what a TUI would want anyway.
+Writing it from the CLI alone is not enough: the shell hook creates sessions
+inside the shim, so the writer has to live there or the index has to be
+rebuilt from directory mtimes.
 
-**7. Agent integration.** `--json` is already there. The next step is
-`undo run --json` and a small MCP server, so an agent that just ran a
-destructive command can revert its own last action instead of asking for
-help. Sandboxed agents do exactly the things this tool is for.
+**7. Agent integration.** `--json` and `undo run --json` are in. The next
+step is a small MCP server, so an agent that just ran a destructive command
+can revert its own last action instead of asking for help. Sandboxed agents
+do exactly the things this tool is for.
 
 **8. Performance.** Every intercepted call does a `getenv`, a TLS lookup, an
 `lstat` and an ignore scan. Per-directory ignore verdicts cached in the shim,

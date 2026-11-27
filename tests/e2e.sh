@@ -293,6 +293,51 @@ run "$c" 'rm u5.txt'
 [[ $? -eq 2 ]] && ok "undo 0 is rejected" || no "undo 0 is rejected"
 export UNDO_DATA_DIR=$old_store
 
+echo "== checkpoints =="
+old_store=$UNDO_DATA_DIR
+export UNDO_DATA_DIR=$work/checkpoint-store
+c=$(fresh)
+printf 'draft\n' >"$c/c1.txt"
+run "$c" 'rm c1.txt'
+"$bin" checkpoint draft >/dev/null 2>&1
+[[ -f $UNDO_DATA_DIR/checkpoints/draft ]] && ok "checkpoint written" || no "checkpoint written"
+[[ $("$bin" checkpoints) == *draft* ]] && ok "checkpoint listed" || no "checkpoint listed"
+printf 'other\n' >"$c/c2.txt"
+run "$c" 'rm c2.txt'
+UNDO_KEEP=1 "$bin" gc >/dev/null 2>&1
+id=$(cat "$UNDO_DATA_DIR/checkpoints/draft")
+[[ -d $UNDO_DATA_DIR/sessions/$id ]] && ok "checkpointed session survives gc" || no "checkpointed session survives gc"
+"$bin" restore draft -y >/dev/null 2>&1
+[[ -f $c/c1.txt && -f $c/c2.txt ]] && ok "restore reverts newer commands too" || no "restore reverts newer commands too"
+"$bin" uncheckpoint draft >/dev/null 2>&1
+[[ ! -f $UNDO_DATA_DIR/checkpoints/draft ]] && ok "uncheckpoint removes it" || no "uncheckpoint removes it"
+"$bin" checkpoint "bad/name" >/dev/null 2>&1
+[[ $? -eq 2 ]] && ok "checkpoint rejects a bad name" || no "checkpoint rejects a bad name"
+"$bin" restore draft >/dev/null 2>&1
+[[ $? -eq 1 ]] && ok "restore reports an unknown checkpoint" || no "restore reports an unknown checkpoint"
+export UNDO_DATA_DIR=$old_store
+
+echo "== run --json =="
+old_store=$UNDO_DATA_DIR
+export UNDO_DATA_DIR=$work/run-json-store
+c=$(fresh)
+printf 'x\n' >"$c/rj.txt"
+out=$(cd "$c" && "$bin" run --json -- sh -c 'rm rj.txt' 2>/dev/null)
+if echo "$out" | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["changes"]>=1 and d["exit"]==0 and d["id"]' 2>/dev/null; then
+    ok "run --json reports the capture"
+else
+    no "run --json reports the capture ($out)"
+fi
+undo "$c"
+[[ -f $c/rj.txt ]] && ok "captured run can be undone" || no "captured run can be undone"
+out=$("$bin" run --json -- true 2>/dev/null)
+if echo "$out" | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["id"] is None and d["changes"]==0' 2>/dev/null; then
+    ok "run --json reports a no-op"
+else
+    no "run --json reports a no-op ($out)"
+fi
+export UNDO_DATA_DIR=$old_store
+
 echo
 if [[ $fails -eq 0 ]]; then
     echo "all tests passed"

@@ -334,15 +334,16 @@ pub fn dir_size(dir: &Path) -> u64 {
 }
 
 /// Drops empty sessions, then prunes the oldest until at most `keep`
-/// remain within `max_bytes`. Live and pinned sessions are never touched,
-/// and neither is the newest one: it is exactly what a bare `undo` reverts.
-pub fn gc(keep: usize, max_bytes: u64) -> io::Result<usize> {
+/// remain within `max_bytes`. Live, pinned and checkpointed sessions are
+/// never touched, and neither is the newest one: it is exactly what a bare
+/// `undo` reverts.
+pub fn gc(keep: usize, max_bytes: u64, protect: &[String]) -> io::Result<usize> {
     tighten_perms();
     let mut removed = 0;
     let mut kept = 0;
     let mut total = 0u64;
     for s in list()? {
-        if s.live() || s.pinned {
+        if s.live() || s.pinned || protect.iter().any(|id| id == &s.id) {
             continue;
         }
         if s.entries.is_empty() {

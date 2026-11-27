@@ -45,3 +45,6 @@ Everything in `crates/undo-shim` runs inside someone else's libc call:
   profile.
 - `cargo fmt --check` is enforced in CI; build with `RUSTFLAGS=-D warnings`.
 - Keep user-facing messages in the CLI (`crates/undo-cli`), not in the shim.
+- `checkpoints/` sits next to `sessions/` and is our own addition: any command
+  that removes sessions (`gc`, `purge`) must keep or prune the checkpoints
+  that name them.
