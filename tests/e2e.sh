@@ -227,6 +227,72 @@ UNDO_KEEP=1 "$bin" gc >/dev/null 2>&1
 left=$(ls "$UNDO_DATA_DIR"/sessions 2>/dev/null | wc -l)
 [[ $left -ge 1 ]] && ok "newest session survived gc" || no "newest session survived gc"
 
+echo "== log =="
+old_store=$UNDO_DATA_DIR
+export UNDO_DATA_DIR=$work/log-store
+c=$(fresh)
+printf 'x\n' >"$c/l1.txt"
+run "$c" 'rm l1.txt'
+printf 'y\n' >"$c/l2.txt"
+run "$c" 'rm l2.txt'
+n=$("$bin" log | wc -l)
+[[ $n -eq 2 ]] && ok "log lists both sessions" || no "log lists both sessions ($n)"
+newest=$("$bin" log --limit 1)
+[[ $newest == *"rm l2.txt"* ]] && ok "log newest first" || no "log newest first"
+if "$bin" log --json | python3 -c 'import json,sys; d=json.load(sys.stdin); assert len(d)==2 and d[0]["pinned"] is False and d[0]["bytes"]>=0 and "undone" in d[0]' 2>/dev/null; then
+    ok "log --json parses"
+else
+    no "log --json parses"
+fi
+"$bin" log --since nope >/dev/null 2>&1
+[[ $? -eq 2 ]] && ok "log rejects a bad duration" || no "log rejects a bad duration"
+export UNDO_DATA_DIR=$old_store
+
+echo "== pin survives gc =="
+old_store=$UNDO_DATA_DIR
+export UNDO_DATA_DIR=$work/pin-store
+c=$(fresh)
+printf 'x\n' >"$c/p1.txt"
+run "$c" 'rm p1.txt'
+printf 'y\n' >"$c/p2.txt"
+run "$c" 'rm p2.txt'
+ids=($(ls "$UNDO_DATA_DIR"/sessions | sort))
+pinned=${ids[-2]}
+"$bin" pin "$pinned" >/dev/null 2>&1
+[[ -f $UNDO_DATA_DIR/sessions/$pinned/pinned ]] && ok "pin writes the marker" || no "pin writes the marker"
+UNDO_KEEP=1 "$bin" gc >/dev/null 2>&1
+[[ -d $UNDO_DATA_DIR/sessions/$pinned ]] && ok "pinned session survived gc" || no "pinned session survived gc"
+"$bin" unpin "$pinned" >/dev/null 2>&1
+UNDO_KEEP=1 "$bin" gc >/dev/null 2>&1
+[[ ! -d $UNDO_DATA_DIR/sessions/$pinned ]] && ok "unpinned session pruned" || no "unpinned session pruned"
+export UNDO_DATA_DIR=$old_store
+
+echo "== undo N =="
+old_store=$UNDO_DATA_DIR
+export UNDO_DATA_DIR=$work/undo-n-store
+c=$(fresh)
+printf 'one\n' >"$c/u1.txt"
+printf 'two\n' >"$c/u2.txt"
+run "$c" 'rm u1.txt'
+run "$c" 'rm u2.txt'
+"$bin" undo 1 -y >/dev/null 2>&1
+[[ -f $c/u2.txt && ! -e $c/u1.txt ]] && ok "undo 1 reverts only the newest" || no "undo 1 reverts only the newest"
+"$bin" undo 1 -y >/dev/null 2>&1
+[[ -f $c/u1.txt ]] && ok "undo 1 again reverts the next one" || no "undo 1 again reverts the next one"
+printf 'three\n' >"$c/u3.txt"
+printf 'four\n' >"$c/u4.txt"
+run "$c" 'rm u3.txt'
+run "$c" 'rm u4.txt'
+"$bin" undo 2 -y >/dev/null 2>&1
+[[ -f $c/u3.txt && -f $c/u4.txt ]] && ok "undo 2 reverts both" || no "undo 2 reverts both"
+printf 'five\n' >"$c/u5.txt"
+run "$c" 'rm u5.txt'
+"$bin" undo 1 -n >/dev/null 2>&1
+[[ ! -e $c/u5.txt ]] && ok "undo -n changes nothing" || no "undo -n changes nothing"
+"$bin" undo 0 >/dev/null 2>&1
+[[ $? -eq 2 ]] && ok "undo 0 is rejected" || no "undo 0 is rejected"
+export UNDO_DATA_DIR=$old_store
+
 echo
 if [[ $fails -eq 0 ]]; then
     echo "all tests passed"

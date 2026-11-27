@@ -36,6 +36,46 @@ pub fn parse_size(s: &str) -> Option<u64> {
     n.checked_mul(mult)
 }
 
+/// Parses `30s`, `10m`, `2h`, `7d`, `1w`, a compound like `1h30m`, or a
+/// bare number of seconds. Returns None for junk.
+pub fn parse_duration(s: &str) -> Option<Duration> {
+    let mut total = 0u64;
+    let mut num = 0u64;
+    let mut digits = false;
+    let mut any = false;
+    for c in s.trim().chars() {
+        if c.is_ascii_digit() {
+            num = num
+                .checked_mul(10)?
+                .checked_add(u64::from(c as u8 - b'0'))?;
+            digits = true;
+        } else if c.is_whitespace() {
+            continue;
+        } else {
+            if !digits {
+                return None;
+            }
+            let mult = match c.to_ascii_lowercase() {
+                's' => 1,
+                'm' => 60,
+                'h' => 3_600,
+                'd' => 86_400,
+                'w' => 604_800,
+                _ => return None,
+            };
+            total = total.checked_add(num.checked_mul(mult)?)?;
+            num = 0;
+            digits = false;
+            any = true;
+        }
+    }
+    if digits {
+        total = total.checked_add(num)?;
+        any = true;
+    }
+    any.then(|| Duration::from_secs(total))
+}
+
 /// RFC 3339 with nanoseconds in UTC, the format the `undone` marker holds.
 pub fn rfc3339(t: SystemTime) -> String {
     let d = t.duration_since(UNIX_EPOCH).unwrap_or(Duration::ZERO);
@@ -155,6 +195,21 @@ mod tests {
         assert_eq!(parse_size("512 MiB"), Some(512 << 20));
         assert_eq!(parse_size("nope"), None);
         assert_eq!(parse_size(""), None);
+    }
+
+    #[test]
+    fn durations() {
+        assert_eq!(parse_duration("30s"), Some(Duration::from_secs(30)));
+        assert_eq!(parse_duration("10m"), Some(Duration::from_secs(600)));
+        assert_eq!(parse_duration("2h"), Some(Duration::from_secs(7_200)));
+        assert_eq!(parse_duration("7d"), Some(Duration::from_secs(604_800)));
+        assert_eq!(parse_duration("1w"), Some(Duration::from_secs(604_800)));
+        assert_eq!(parse_duration("1h30m"), Some(Duration::from_secs(5_400)));
+        assert_eq!(parse_duration("1h 30m"), Some(Duration::from_secs(5_400)));
+        assert_eq!(parse_duration("45"), Some(Duration::from_secs(45)));
+        assert_eq!(parse_duration("nope"), None);
+        assert_eq!(parse_duration(""), None);
+        assert_eq!(parse_duration("1x"), None);
     }
 
     #[test]

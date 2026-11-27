@@ -41,6 +41,7 @@ fn session_for(dir: &Path, journal: &[u8]) -> Session {
         done: true,
         pid: 0,
         degraded: None,
+        pinned: false,
         entries: journal::parse(journal),
     }
 }

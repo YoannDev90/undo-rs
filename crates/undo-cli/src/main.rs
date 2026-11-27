@@ -9,6 +9,7 @@ use std::io::{self, BufRead, Write};
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use undo_core::config;
 use undo_core::restore::{self, Direction, Options, Outcome};
@@ -28,7 +29,12 @@ usage:
   undo diff [id]          show what a session changed, with content diffs
   undo run [--] <cmd...>  run one command with the shim armed (no hook needed)
   undo list               list recent sessions
+  undo log [--since 1h] [--limit N]
+                          list recent commands, oldest first out
   undo show [id]          show what a session changed
+  undo pin [id]           keep a session out of `undo gc`
+  undo unpin [id]         release it again
+  undo undo <N>           revert the last N commands, newest first
   undo gc                 prune old, empty, and oversized sessions
   undo purge              delete all stored sessions and backups
   undo doctor             check the install and run a live self-test
@@ -37,7 +43,7 @@ flags:
   -n, --dry-run   show what would happen without doing it
   -y, --yes       skip the confirmation prompt
       --force     overwrite files that changed after the session
-      --json      machine-readable output (list, show)
+      --json      machine-readable output (list, log, show)
   -V, --version   print version
 ";
 
@@ -96,6 +102,10 @@ fn main() -> ExitCode {
 
     let code = match args[0].as_str() {
         "list" | "ls" => cmd_list(json),
+        "log" => cmd_log(&args[1..], json),
+        "pin" => cmd_pin(&args[1..], true),
+        "unpin" => cmd_pin(&args[1..], false),
+        "undo" => cmd_undo_many(&args[1..], &opts, yes),
         "show" => cmd_show(&args[1..], json),
         "diff" => cmd_diff(&args[1..]),
         "gc" => cmd_gc(args.get(1).map(String::as_str) == Some("--auto")),
@@ -139,7 +149,7 @@ fn main() -> ExitCode {
 // ------------------------------------------------------------------ undo
 
 fn preview(s: &Session, full: bool) {
-    println!("$ {}  ({}, {} changes)", s.cmd, s.when(), s.entries.len());
+    println!("$ {}  ({}, {})", s.cmd, s.when(), changes(s.entries.len()));
     let show = if s.entries.len() > 10 && !full {
         &s.entries[..10]
     } else {
@@ -248,6 +258,22 @@ fn cmd_apply(s: &Session, dir: Direction, opts: &Options, yes: bool) -> i32 {
 
 // ------------------------------------------------------------- listing
 
+fn session_json(s: &Session) -> String {
+    format!(
+        "{{\"id\":{},\"command\":{},\"changes\":{},\"bytes\":{},\"pinned\":{},\"undone\":{},\"degraded\":{}}}",
+        jstr(&s.id),
+        jstr(&s.cmd),
+        s.entries.len(),
+        s.size(),
+        s.pinned,
+        s.undone,
+        match &s.degraded {
+            Some(d) => jstr(d),
+            None => "null".into(),
+        }
+    )
+}
+
 fn cmd_list(json: bool) -> i32 {
     let sessions = match sess::list() {
         Ok(s) => s,
@@ -260,19 +286,7 @@ fn cmd_list(json: bool) -> i32 {
         let items: Vec<String> = sessions
             .iter()
             .filter(|s| !s.entries.is_empty())
-            .map(|s| {
-                format!(
-                    "{{\"id\":{},\"command\":{},\"changes\":{},\"undone\":{},\"degraded\":{}}}",
-                    jstr(&s.id),
-                    jstr(&s.cmd),
-                    s.entries.len(),
-                    s.undone,
-                    match &s.degraded {
-                        Some(d) => jstr(d),
-                        None => "null".into(),
-                    }
-                )
-            })
+            .map(session_json)
             .collect();
         println!("[{}]", items.join(","));
         return 0;
@@ -287,20 +301,255 @@ fn cmd_list(json: bool) -> i32 {
             "!"
         } else if s.undone {
             "u"
+        } else if s.pinned {
+            "p"
         } else {
             " "
         };
         let cmd = truncate(&s.cmd, 60);
         println!(
-            "{mark} {}  {}  {:3} changes  {}",
+            "{mark} {}  {}  {}  {}",
             s.short_id(),
             s.when(),
-            s.entries.len(),
+            changes(s.entries.len()),
             cmd
         );
     }
     if shown == 0 {
         println!("no sessions recorded (is the shell hook sourced?)");
+    }
+    0
+}
+
+/// `undo log`: like `list`, but with size and a two-column state, plus
+/// `--since` and `--limit` filters. `--since` takes a duration (`30m`,
+/// `2h`, `7d`), not a date: sessions are named by their start time.
+fn cmd_log(args: &[String], json: bool) -> i32 {
+    let mut since = None;
+    let mut limit = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--since" => match args.get(i + 1).and_then(|v| util::parse_duration(v)) {
+                Some(d) => {
+                    since = Some(d);
+                    i += 2;
+                }
+                None => {
+                    eprintln!("undo: log --since needs a duration like 30m, 2h or 7d");
+                    return 2;
+                }
+            },
+            "--limit" => match args.get(i + 1).and_then(|v| v.parse::<usize>().ok()) {
+                Some(n) if n > 0 => {
+                    limit = Some(n);
+                    i += 2;
+                }
+                _ => {
+                    eprintln!("undo: log --limit needs a positive number");
+                    return 2;
+                }
+            },
+            other => {
+                eprintln!("undo: log: unexpected argument {other:?}");
+                return 2;
+            }
+        }
+    }
+    let sessions = match sess::list() {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("undo: {e}");
+            return 1;
+        }
+    };
+    let cutoff = since.map(|d| {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        now.saturating_sub(d.as_secs())
+    });
+    let mut shown: Vec<&Session> = sessions
+        .iter()
+        .filter(|s| !s.entries.is_empty())
+        .filter(|s| {
+            cutoff.is_none_or(|c| {
+                s.id.get(..10)
+                    .and_then(|p| p.parse::<u64>().ok())
+                    .is_none_or(|t| t >= c)
+            })
+        })
+        .collect();
+    if let Some(n) = limit {
+        shown.truncate(n);
+    }
+    if json {
+        let items: Vec<String> = shown.iter().map(|s| session_json(s)).collect();
+        println!("[{}]", items.join(","));
+        return 0;
+    }
+    if shown.is_empty() {
+        println!("no sessions recorded (is the shell hook sourced?)");
+        return 0;
+    }
+    for s in shown {
+        // `p` pinned, `u` undone, `!` degraded recording.
+        let pin = if s.pinned { 'p' } else { '-' };
+        let state = if s.degraded.is_some() {
+            '!'
+        } else if s.undone {
+            'u'
+        } else {
+            '-'
+        };
+        println!(
+            "[{pin}{state}]  {}  {}  {}  {:>9}  {}",
+            s.short_id(),
+            s.when(),
+            changes(s.entries.len()),
+            util::human_bytes(s.size()),
+            truncate(&s.cmd, 60)
+        );
+    }
+    0
+}
+
+fn cmd_pin(args: &[String], pin: bool) -> i32 {
+    let s = match args.first() {
+        Some(id) => match sess::get(id) {
+            Ok(s) => s,
+            Err(_) => {
+                eprintln!("undo: no such session {id:?}");
+                return 1;
+            }
+        },
+        None => {
+            let found = if pin {
+                sess::latest()
+            } else {
+                sess::latest_pinned()
+            };
+            match found {
+                Ok(s) => s,
+                Err(_) => {
+                    eprintln!(
+                        "undo: {}",
+                        if pin {
+                            "nothing to pin"
+                        } else {
+                            "no pinned session"
+                        }
+                    );
+                    return 1;
+                }
+            }
+        }
+    };
+    let res = if pin { s.pin() } else { s.unpin() };
+    match res {
+        Ok(()) => {
+            if pin {
+                println!(
+                    "pinned {}  ($ {}, {})\nundo gc will keep it until you unpin",
+                    s.short_id(),
+                    s.cmd,
+                    changes(s.entries.len())
+                );
+            } else {
+                println!("unpinned {}", s.short_id());
+            }
+            0
+        }
+        Err(e) => {
+            eprintln!("undo: {e}");
+            1
+        }
+    }
+}
+
+/// `undo undo <n>`: revert the last `n` commands, newest first. Confirms
+/// once, checks every session is finished before touching anything, and
+/// stops at the first replay error.
+fn cmd_undo_many(args: &[String], opts: &Options, yes: bool) -> i32 {
+    let n = match args.first().and_then(|a| a.parse::<usize>().ok()) {
+        Some(n) if n > 0 => n,
+        _ => {
+            eprintln!("undo: usage: undo undo <count>");
+            return 2;
+        }
+    };
+    if args.len() > 1 {
+        eprintln!("undo: undo takes one count");
+        return 2;
+    }
+    let sessions = match sess::recent(n) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("undo: {e}");
+            return 1;
+        }
+    };
+    if sessions.is_empty() {
+        eprintln!("undo: nothing to undo");
+        return 1;
+    }
+    for s in &sessions {
+        if s.live() && !opts.force {
+            eprintln!(
+                "undo: {} may still be running (pid {}); --force to override",
+                s.short_id(),
+                s.pid
+            );
+            return 1;
+        }
+    }
+    if !opts.dry_run && !yes {
+        println!("will revert {}, newest first:\n", commands(sessions.len()));
+        for s in &sessions {
+            println!(
+                "  {}  {}  {}  {}",
+                s.short_id(),
+                s.when(),
+                changes(s.entries.len()),
+                truncate(&s.cmd, 60)
+            );
+        }
+        if !confirm("\nrevert these? [y/N] ") {
+            println!("aborted");
+            return 0;
+        }
+    }
+    let mut total = 0;
+    let mut count = 0;
+    for s in &sessions {
+        match restore::run(s, Direction::Undo, opts) {
+            Ok(res) => {
+                for w in &res.skipped {
+                    eprintln!("skipped: {w}");
+                }
+                if opts.dry_run {
+                    println!("$ {}  ({})", s.cmd, s.when());
+                    for a in &res.actions {
+                        println!("{a}");
+                    }
+                    println!();
+                } else {
+                    println!("{}  restored {}", s.short_id(), changes(res.done));
+                }
+                total += res.done;
+                count += 1;
+            }
+            Err(e) => {
+                eprintln!("undo: {}: {e}", s.short_id());
+                return 1;
+            }
+        }
+    }
+    if opts.dry_run {
+        println!("would revert {}", commands(count));
+    } else {
+        println!("restored {} across {}", changes(total), commands(count));
     }
     0
 }
@@ -733,11 +982,11 @@ fn cmd_interactive(opts: &Options, yes: bool) -> i32 {
     for (i, s) in sessions.iter().enumerate() {
         let mark = if s.undone { "u" } else { " " };
         println!(
-            "{:2} {} {}  {:3} changes  {}",
+            "{:2} {} {}  {}  {}",
             i + 1,
             mark,
             s.when(),
-            s.entries.len(),
+            changes(s.entries.len()),
             truncate(&s.cmd, 55)
         );
     }
@@ -824,6 +1073,22 @@ fn truncate(s: &str, max: usize) -> String {
     }
     let kept: String = s.chars().take(max - 3).collect();
     format!("{kept}...")
+}
+
+fn changes(n: usize) -> String {
+    if n == 1 {
+        "1 change".into()
+    } else {
+        format!("{n} changes")
+    }
+}
+
+fn commands(n: usize) -> String {
+    if n == 1 {
+        "1 command".into()
+    } else {
+        format!("{n} commands")
+    }
 }
 
 fn jstr(s: &str) -> String {

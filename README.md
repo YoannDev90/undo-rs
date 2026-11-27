@@ -15,6 +15,15 @@ $ undo
 $ cat x          # back
 ```
 
+Step back further, or keep a session around:
+
+```console
+$ undo undo 3                 # revert the last three commands, newest first
+$ undo log --since 2h         # what changed this afternoon
+$ undo pin 1795813414560827   # keep this session out of `undo gc`
+$ undo unpin 1795813414560827
+```
+
 ## Status
 
 Working, and tested against real filesystem operations:
@@ -36,9 +45,10 @@ Working, and tested against real filesystem operations:
 | `removexattr`, `lremovexattr`, `fremovexattr` | old value | attribute back |
 | anything too big, or unlinkable | `lost` entry | reported, not silently ignored |
 
-`undo`, `undo redo`, `undo list`, `undo show`, `undo diff`, `undo apply`,
-`undo run`, `undo gc`, `undo purge`, `undo doctor` and `undo -i` are
-implemented, with `-n/--dry-run`, `-y/--yes`, `--force` and `--json`.
+`undo`, `undo redo`, `undo list`, `undo log`, `undo show`, `undo diff`,
+`undo apply`, `undo run`, `undo gc`, `undo purge`, `undo pin`, `undo unpin`,
+`undo undo <N>`, `undo doctor` and `undo -i` are implemented, with
+`-n/--dry-run`, `-y/--yes`, `--force` and `--json`.
 
 Not ported (yet): `upgrade`, `uninstall`, the install script, completions,
 packaging, and the website. None of them are interesting for a port; see
@@ -91,6 +101,7 @@ $UNDO_DATA_DIR/sessions/           (mode 0700)
     ├── pid        owning process
     ├── done       written when the command finished
     ├── undone     RFC3339 time of the last undo
+    ├── pinned     marker: `undo gc` leaves this session alone
     ├── degraded   why recording stopped, if it did
     └── budget     bytes stored so far, shared by the whole session
 ```
@@ -169,7 +180,8 @@ deletions, `rm -rf` of a tree, `>` truncation, `mv` over an existing file,
 `mkdir`, `chmod`, symlinks, dedup of repeated writes, ignored trees, redo
 toggling, a non-UTF-8 filename, mtime restore, xattr restore (including
 through a truncation, which exercises the attribute copy), no-op `chown`,
-exit-code passthrough, `--json` and `doctor`.
+exit-code passthrough, `--json`, `log --since/--limit`, `pin` surviving `gc`,
+`undo undo <n>` (including dry-run and a bad count) and `doctor`.
 
 Then add the hook for your shell and open a new terminal:
 
@@ -213,16 +225,15 @@ now; POSIX ACLs (`system.posix_acl_access`) need a small encoder rather than
 a byte blob, and `fallocate`/`FALLOC_FL_PUNCH_HOLE` needs a hole map to
 restore sparseness. Both are the same shape as the ops already there.
 
-**5. Checkpoints, not just the last command.** `undo checkpoint <name>`,
-`undo restore <name>`, `undo undo 3` (revert the last three commands),
-`undo pin <id>` (protect a session from `gc`), `undo log --since 1h`. The
-journal already has everything needed; this is CLI work plus a named-session
-directory.
+**5. Named checkpoints.** `undo undo <n>`, `undo pin` and `undo log --since`
+are in. What is still missing is naming a point in time (`undo checkpoint
+<name>`, `undo restore <name>`), so a session survives by name instead of by
+id. The journal already has everything needed; this is CLI work plus a small
+`checkpoints/` directory.
 
-**6. An index for `list`.** `list` walks every session directory. One
+**6. An index for `list` and `log`.** Both walk every session directory. One
 append-only index file with `(id, cmd, changes, bytes, undone)` makes it a
-single read at any store size, and it is what `undo log` and a TUI would
-want anyway.
+single read at any store size, and it is what a TUI would want anyway.
 
 **7. Agent integration.** `--json` is already there. The next step is
 `undo run --json` and a small MCP server, so an agent that just ran a

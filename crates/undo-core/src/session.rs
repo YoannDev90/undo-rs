@@ -9,6 +9,7 @@
 //! pid      process that owns the command
 //! done     written when the command finished
 //! undone   RFC3339 nanosecond time of the last undo
+//! pinned   marker set by `undo pin`; `undo gc` leaves the session alone
 //! degraded why the shim stopped recording
 //! budget   bytes stored so far, shared by every process in the session
 //! ```
@@ -17,7 +18,7 @@ use std::fs;
 use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::journal::{self, Entry};
 use crate::util;
@@ -32,6 +33,7 @@ pub struct Session {
     pub done: bool,
     pub pid: i32,
     pub degraded: Option<String>,
+    pub pinned: bool,
     pub entries: Vec<Entry>,
 }
 
@@ -78,6 +80,27 @@ impl Session {
 
     pub fn when(&self) -> String {
         util::format_id_time(&self.id)
+    }
+
+    /// When the command started, from the epoch prefix of the session id.
+    pub fn started(&self) -> Option<SystemTime> {
+        let secs: u64 = self.id.get(..10)?.parse().ok()?;
+        Some(UNIX_EPOCH + Duration::from_secs(secs))
+    }
+
+    /// Keeps the session out of `undo gc`.
+    pub fn pin(&self) -> io::Result<()> {
+        fs::write(
+            self.dir.join("pinned"),
+            util::rfc3339(SystemTime::now()) + "\n",
+        )
+    }
+
+    pub fn unpin(&self) -> io::Result<()> {
+        match fs::remove_file(self.dir.join("pinned")) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        }
     }
 
     pub fn mark_done(&self) -> io::Result<()> {
@@ -137,6 +160,7 @@ pub fn load(dir: &Path) -> io::Result<Session> {
             .and_then(|p| p.parse().ok())
             .unwrap_or(0),
         degraded: read_string(&dir.join("degraded")).filter(|d| !d.is_empty()),
+        pinned: dir.join("pinned").exists(),
         entries: Vec::new(),
     };
     if let Ok(meta) = fs::metadata(dir.join("undone")) {
@@ -234,6 +258,24 @@ pub fn latest_undone() -> io::Result<Session> {
     best.ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "nothing to redo"))
 }
 
+/// The newest `n` sessions with changes that have not been undone, newest
+/// first. This is the set `undo undo <n>` walks.
+pub fn recent(n: usize) -> io::Result<Vec<Session>> {
+    Ok(list()?
+        .into_iter()
+        .filter(|s| !s.entries.is_empty() && !s.undone)
+        .take(n)
+        .collect())
+}
+
+/// The newest session protected from `gc`, for a bare `undo unpin`.
+pub fn latest_pinned() -> io::Result<Session> {
+    list()?
+        .into_iter()
+        .find(|s| s.pinned)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no pinned session"))
+}
+
 pub fn create(cmd: &str) -> io::Result<Session> {
     let root = root();
     fs::create_dir_all(&root)?;
@@ -264,6 +306,7 @@ pub fn create(cmd: &str) -> io::Result<Session> {
         done: false,
         pid: std::process::id() as i32,
         degraded: None,
+        pinned: false,
         entries: Vec::new(),
     })
 }
@@ -291,15 +334,15 @@ pub fn dir_size(dir: &Path) -> u64 {
 }
 
 /// Drops empty sessions, then prunes the oldest until at most `keep`
-/// remain within `max_bytes`. Live sessions are never touched, and neither
-/// is the newest one: it is exactly what a bare `undo` reverts.
+/// remain within `max_bytes`. Live and pinned sessions are never touched,
+/// and neither is the newest one: it is exactly what a bare `undo` reverts.
 pub fn gc(keep: usize, max_bytes: u64) -> io::Result<usize> {
     tighten_perms();
     let mut removed = 0;
     let mut kept = 0;
     let mut total = 0u64;
     for s in list()? {
-        if s.live() {
+        if s.live() || s.pinned {
             continue;
         }
         if s.entries.is_empty() {
