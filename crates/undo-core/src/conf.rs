@@ -18,6 +18,11 @@
 //! The format is one `key = value` per line. `#` starts a comment, blank
 //! lines are ignored, a value may be quoted, sizes take a K/M/G suffix, and
 //! `ignore` may be repeated to add entries.
+//!
+//! A directory may also carry a `.undo.conf` of its own, which applies to the
+//! tree under it: `load` walks up from the working directory, so a repository
+//! or one project inside a monorepo can say what to leave alone there. Such a
+//! file may set only [`PROJECT_KEYS`] -- see the constant for why.
 
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -39,6 +44,20 @@ pub const KEYS: [&str; 12] = [
     "shell",
     "capture_shell",
 ];
+
+/// The name of a project file: a `.undo.conf` in a directory applies to the
+/// tree under it.
+pub const PROJECT: &str = ".undo.conf";
+
+/// The keys a project file may set. Everything else is refused, and the three
+/// here are the ones that only narrow what is recorded in that tree.
+///
+/// The rest are refused because a project file arrives with a clone: `shim`
+/// would let a repository point `LD_PRELOAD` at a library it ships, `data_dir`
+/// would let it move or fill the store, and the size limits would let it stop
+/// keeping anything at all -- silently, since a skip looks like a file that
+/// never changed.
+pub const PROJECT_KEYS: [&str; 3] = ["ignore", "ignore_file", "default_ignore"];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Settings {
@@ -100,6 +119,8 @@ impl Settings {
 pub enum Origin {
     Default,
     File,
+    /// A `.undo.conf` in the tree the command ran in.
+    Project,
     Env,
 }
 
@@ -108,6 +129,7 @@ impl fmt::Display for Origin {
         match self {
             Origin::Default => f.write_str("default"),
             Origin::File => f.write_str("file"),
+            Origin::Project => f.write_str("project"),
             Origin::Env => f.write_str("env"),
         }
     }
@@ -223,6 +245,13 @@ struct Parsed {
 }
 
 fn parse_text(path: &Path, text: &str) -> Result<Parsed, Error> {
+    parse_text_in(path, text, false)
+}
+
+/// `project` refuses every key outside [`PROJECT_KEYS`]. The check runs before
+/// the value is looked at, so a project file that tries `shim = ./x.so` is
+/// told what a project file may set instead of being told the path is odd.
+fn parse_text_in(path: &Path, text: &str, project: bool) -> Result<Parsed, Error> {
     let base = path.parent().unwrap_or_else(|| Path::new("/"));
     let mut out = Parsed {
         settings: Settings::default(),
@@ -243,6 +272,12 @@ fn parse_text(path: &Path, text: &str) -> Result<Parsed, Error> {
             return Err(err(format!("expected 'key = value', found '{line}'")));
         };
         let key = key.trim().to_ascii_lowercase();
+        if project && !PROJECT_KEYS.contains(&key.as_str()) {
+            return Err(err(format!(
+                "'{key}' is not allowed in a project file; it may set only {}",
+                PROJECT_KEYS.join(", ")
+            )));
+        }
         let raw_value = value.trim();
         let value = unquote(raw_value);
         let s = &mut out.settings;
@@ -319,9 +354,23 @@ pub struct Loaded {
     pub origins: Vec<(&'static str, Origin)>,
     /// `(key, line)` for the keys the file set.
     pub lines: Vec<(&'static str, usize)>,
+    /// The `.undo.conf` files applied, outermost first. Empty when none was
+    /// found above the working directory.
+    pub project: Vec<PathBuf>,
+    /// `(key, file, line)` for the keys a project file set.
+    pub project_lines: Vec<(&'static str, PathBuf, usize)>,
 }
 
 impl Loaded {
+    /// Where a key was set in a project file, if it was.
+    pub fn project_line(&self, key: &str) -> Option<(&Path, usize)> {
+        self.project_lines
+            .iter()
+            .rev()
+            .find(|(k, ..)| *k == key)
+            .map(|(_, p, l)| (p.as_path(), *l))
+    }
+
     /// The origin of one key.
     pub fn origin(&self, key: &str) -> Origin {
         self.origins
@@ -336,8 +385,44 @@ impl Loaded {
     }
 }
 
-/// Reads the file, then lets the environment override it.
+/// The project files above `start`, outermost first, so that applying them in
+/// order leaves the nearest one winning.
+pub fn project_files(start: &Path) -> Vec<PathBuf> {
+    if std::env::var_os("UNDO_NO_PROJECT").is_some_and(|v| !v.is_empty()) {
+        return Vec::new();
+    }
+    let mut found = Vec::new();
+    for dir in start.ancestors() {
+        let f = dir.join(PROJECT);
+        if f.is_file() {
+            found.push(f);
+        }
+    }
+    found.reverse();
+    found
+}
+
+/// Copies into `s` the keys `p` set. A project file adds its ignore patterns
+/// to whatever the settings already have; the other two keys replace theirs.
+fn merge(s: &mut Settings, p: &Parsed) {
+    for (key, _) in &p.seen {
+        match *key {
+            "ignore" => s.ignore.extend(p.settings.ignore.iter().cloned()),
+            "ignore_file" => s.ignore_file = p.settings.ignore_file.clone(),
+            "default_ignore" => s.default_ignore = p.settings.default_ignore,
+            _ => {}
+        }
+    }
+}
+
+/// Reads the file, then the project files above the working directory, then
+/// lets the environment override everything.
 pub fn load() -> Result<Loaded, Error> {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
+    load_from(&cwd)
+}
+
+pub fn load_from(cwd: &Path) -> Result<Loaded, Error> {
     let path = path();
     let mut present = false;
     let mut settings = Settings::default();
@@ -369,6 +454,24 @@ pub fn load() -> Result<Loaded, Error> {
             (*k, o)
         })
         .collect::<Vec<_>>();
+    let mut project = Vec::new();
+    let mut project_lines = Vec::new();
+    for file in project_files(cwd) {
+        let text = std::fs::read_to_string(&file).map_err(|e| Error {
+            path: file.clone(),
+            line: 0,
+            msg: e.to_string(),
+        })?;
+        let parsed = parse_text_in(&file, &text, true)?;
+        merge(&mut settings, &parsed);
+        for (key, line) in parsed.seen {
+            project_lines.push((key, file.clone(), line));
+            if let Some((_, o)) = origins.iter_mut().find(|(k, _)| *k == key) {
+                *o = Origin::Project;
+            }
+        }
+        project.push(file);
+    }
     apply_env(&mut settings, &mut origins, &path);
     Ok(Loaded {
         path,
@@ -376,6 +479,8 @@ pub fn load() -> Result<Loaded, Error> {
         settings,
         origins,
         lines,
+        project,
+        project_lines,
     })
 }
 
@@ -565,6 +670,12 @@ pub const TEMPLATE: &str = r#"# undo settings. Every line is optional: what is l
 # restart is paid once per shell, and `undo shell` is the same thing without
 # touching your rc.
 # capture_shell = off
+
+# A directory may also carry a `.undo.conf` of its own, which applies to the
+# tree under it and may set only ignore, ignore_file and default_ignore: a
+# repository saying `ignore = corpus:snapshots` leaves its own data alone
+# without changing anything for the projects beside it. `undo config` lists
+# the ones it found, and UNDO_NO_PROJECT=1 turns the search off.
 "#;
 
 #[cfg(test)]
@@ -696,6 +807,88 @@ mod tests {
             origins.iter().find(|(k, _)| *k == "keep").unwrap().1,
             Origin::Env
         );
+    }
+
+    /// A directory tree of its own, so a test never depends on where the
+    /// suite happens to run.
+    fn tree(name: &str, files: &[(&str, &str)]) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("undo-conf-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        for (rel, text) in files {
+            let p = root.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, text).unwrap();
+        }
+        root
+    }
+
+    #[test]
+    fn a_project_file_is_found_above_the_directory_it_applies_to() {
+        let root = tree(
+            "found",
+            &[
+                (".undo.conf", "ignore = top\n"),
+                ("repo/.undo.conf", "ignore = repo\n"),
+            ],
+        );
+        let files = project_files(&root.join("repo/src/deep"));
+        assert_eq!(
+            files,
+            vec![root.join(".undo.conf"), root.join("repo/.undo.conf")],
+            "outermost first, so the nearest one is applied last"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_nearest_project_file_wins_and_ignore_adds_up() {
+        let root = tree(
+            "merge",
+            &[
+                (".undo.conf", "ignore = outer\ndefault_ignore = off\n"),
+                ("repo/.undo.conf", "ignore = inner\ndefault_ignore = on\n"),
+            ],
+        );
+        let parsed =
+            |p: &Path| parse_text_in(p, &std::fs::read_to_string(p).unwrap(), true).unwrap();
+        let mut s = Settings::default();
+        merge(&mut s, &parsed(&root.join(".undo.conf")));
+        merge(&mut s, &parsed(&root.join("repo/.undo.conf")));
+        assert_eq!(s.ignore, vec!["outer".to_string(), "inner".to_string()]);
+        assert!(s.default_ignore, "the file nearest the command decides");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_project_file_may_not_set_anything_but_the_three_keys() {
+        for (text, key) in [
+            ("data_dir = /tmp/elsewhere\n", "data_dir"),
+            ("keep = 1\n", "keep"),
+            ("max_bytes = 0\n", "max_bytes"),
+            ("shim = ./libundo.so\n", "shim"),
+            ("capture_shell = on\n", "capture_shell"),
+        ] {
+            let path = Path::new("/tmp/repo/.undo.conf");
+            let e = parse_text_in(path, text, true).unwrap_err();
+            assert!(
+                e.msg.contains(key) && e.msg.contains("ignore, ignore_file, default_ignore"),
+                "'{text}' gave '{}'",
+                e.msg
+            );
+            // the same line is fine in the user's own file
+            assert!(parse_text_in(path, text, false).is_ok(), "{text}");
+        }
+    }
+
+    #[test]
+    fn undo_no_project_turns_discovery_off() {
+        let root = tree("off", &[(".undo.conf", "ignore = x\n")]);
+        unsafe { std::env::set_var("UNDO_NO_PROJECT", "1") };
+        let files = project_files(&root.join("sub"));
+        unsafe { std::env::remove_var("UNDO_NO_PROJECT") };
+        assert!(files.is_empty());
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

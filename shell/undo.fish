@@ -59,6 +59,13 @@ function _undo_preexec --on-event fish_preexec
     string match -q 'undo' -- $cmd; and return
     string match -q 'undo *' -- $cmd; and return
 
+    # the ignore list changes with the directory: a `.undo.conf` in the tree
+    # applies to the commands run there and not to the ones above it
+    if not set -q _undo_conf_dir; or test "$_undo_conf_dir" != "$PWD"
+        set -g _undo_conf_dir $PWD
+        command undo config --fish --ignore 2>/dev/null | source
+    end
+
     set -l id (date +%s%N | string sub -l 16)
     set -l dir $UNDO_DATA_DIR/sessions/$id
     command mkdir -p $dir/data 2>/dev/null; or return

@@ -48,7 +48,7 @@ usage:
   undo unpin [id]         release it again
   undo undo <N>           revert the last N commands, newest first
   undo gc                 prune old, empty, and oversized sessions
-  undo config [path|init|check|edit] [--sh|--fish]
+  undo config [path|init|check|edit] [--sh|--fish] [--ignore]
                           show the settings, their file and where each came from
   undo purge              delete all stored sessions and backups
   undo doctor             check the install and run a live self-test
@@ -1548,10 +1548,36 @@ fn print_env(sh: bool) {
     }
 }
 
+/// Only the ignore list, which is the one setting a project file changes as
+/// the shell moves around: the hooks call this after `cd` so `.undo.conf` in
+/// the tree applies to the commands run there and not to the ones above it.
+fn print_ignore(fish: bool) {
+    let s = conf::load().map(|l| l.settings).unwrap_or_default();
+    let ig = conf::ignore_patterns(&s);
+    if ig.is_empty() {
+        if fish {
+            println!("set -e UNDO_IGNORE");
+        } else {
+            println!("unset UNDO_IGNORE");
+        }
+        return;
+    }
+    let v = conf::shell_quote(&ig.join(":"));
+    if fish {
+        println!("set -gx UNDO_IGNORE {v}");
+    } else {
+        println!("export UNDO_IGNORE={v}");
+    }
+}
+
 fn cmd_config(args: &[String], json: bool) -> i32 {
     let has = |f: &str| args.iter().any(|a| a == f);
     if has("--sh") || has("--fish") {
-        print_env(has("--sh"));
+        if has("--ignore") {
+            print_ignore(has("--fish"));
+        } else {
+            print_env(has("--sh"));
+        }
         return 0;
     }
     match args.first().map(String::as_str) {
@@ -1592,6 +1618,11 @@ fn cmd_config_show(json: bool) -> i32 {
         let v = serde_json::json!({
             "path": loaded.path.display().to_string(),
             "present": loaded.present,
+            "project": loaded
+                .project
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect::<Vec<_>>(),
             "values": values,
         });
         println!("{v}");
@@ -1605,6 +1636,9 @@ fn cmd_config_show(json: bool) -> i32 {
             loaded.path.display()
         );
     }
+    for p in &loaded.project {
+        println!("  and from {} (this tree only)", p.display());
+    }
     let rows = conf::KEYS
         .iter()
         .map(|k| {
@@ -1612,6 +1646,10 @@ fn cmd_config_show(json: bool) -> i32 {
             if loaded.origin(*k) == conf::Origin::Env {
                 let i = conf::KEYS.iter().position(|x| x == k).unwrap_or(0);
                 origin = format!("env {}", conf::ENV[i]);
+            } else if loaded.origin(*k) == conf::Origin::Project {
+                if let Some((file, line)) = loaded.project_line(k) {
+                    origin = format!("{origin} {}:{line}", file.display());
+                }
             } else if let Some(line) = loaded.line(k) {
                 origin = format!("{origin} line {line}");
             }
@@ -1712,6 +1750,11 @@ fn cmd_config_check(json: bool) -> i32 {
                 "ok": true,
                 "path": loaded.path.display().to_string(),
                 "present": loaded.present,
+                "project": loaded
+                    .project
+                    .iter()
+                    .map(|p| p.display().to_string())
+                    .collect::<Vec<_>>(),
                 "settings": set,
                 "notes": notes,
             })
@@ -1724,6 +1767,18 @@ fn cmd_config_check(json: bool) -> i32 {
         set,
         if set == 1 { "" } else { "s" }
     );
+    for p in &loaded.project {
+        let n = loaded
+            .project_lines
+            .iter()
+            .filter(|(_, f, _)| f == p)
+            .count();
+        println!(
+            "ok   {} ({n} setting{} in this tree)",
+            p.display(),
+            if n == 1 { "" } else { "s" }
+        );
+    }
     for n in notes {
         println!("note {n}");
     }
@@ -1802,6 +1857,15 @@ fn cmd_doctor(json: bool) -> i32 {
         Err(e) => {
             checks.push(("FAIL", format!("config: {e}")));
             bad += 1;
+        }
+    }
+    if let Ok(l) = conf::load() {
+        for p in &l.project {
+            let n = l.project_lines.iter().filter(|(_, f, _)| f == p).count();
+            checks.push((
+                "ok",
+                format!("project {} ({} settings here)", p.display(), n),
+            ));
         }
     }
 

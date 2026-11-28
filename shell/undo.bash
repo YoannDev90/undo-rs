@@ -57,6 +57,14 @@ _undo_preexec() {
     local cmd=$BASH_COMMAND
     case $cmd in undo | 'undo '*) return 0 ;; esac
 
+    # the ignore list changes with the directory: a `.undo.conf` in the tree
+    # applies to the commands run there and not to the ones above it, so it is
+    # reread after a `cd` rather than only when the shell started
+    if [[ ${_undo_conf_dir-} != "$PWD" ]]; then
+        _undo_conf_dir=$PWD
+        eval "$(command undo config --sh --ignore 2>/dev/null)"
+    fi
+
     local id=${EPOCHREALTIME/./}
     local dir=$UNDO_DATA_DIR/sessions/$id
     mkdir -p "$dir/data" 2>/dev/null || return 0

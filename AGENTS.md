@@ -66,6 +66,21 @@ the `cdylib` with only a warning), asserts `libundo.so` is a musl dynamic
 object, then runs `tests/e2e.sh`, `tests/release.sh` and the staged tarball
 on a bare Alpine. CI and the release both call that script.
 
+## Settings
+
+- `crates/undo-core/src/conf.rs` owns the format; the environment still wins
+  over the file, and every key must exist in `KEYS`, `ENV` and the template.
+- a project file (`.undo.conf`, found by walking up from the working
+  directory) may set only `PROJECT_KEYS`. It arrives with a clone, so nothing
+  that decides what runs (`shim`) or where data goes (`data_dir`) may come
+  from one; the rest is refused with a line number.
+- the shell hooks reread only the ignore list after a `cd` (`undo config
+  --sh --ignore`), because that is the one key a project file changes as the
+  shell moves around. Adding another key to `PROJECT_KEYS` means adding it
+  there too.
+- `UNDO_NO_PROJECT=1` turns discovery off; `tests/e2e.sh` sets it so the suite
+  does not depend on what is above its temp directory.
+
 ## Conventions
 
 - Edition 2024, `panic = "abort"` in every profile; `libc` is the only

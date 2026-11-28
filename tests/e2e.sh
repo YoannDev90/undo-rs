@@ -20,6 +20,9 @@ export UNDO_LIB=$lib
 # cannot change what the suite is testing
 export UNDO_CONFIG=$work/no-such-file.conf
 export XDG_CONFIG_HOME=$work/xdg-config
+# a .undo.conf above the temp tree would change what is recorded; the tests
+# that are about project files turn discovery back on for themselves
+export UNDO_NO_PROJECT=1
 
 fails=0
 ok() { printf 'ok   %s\n' "$1"; }
@@ -122,6 +125,89 @@ before=$(ls "$UNDO_DATA_DIR"/sessions 2>/dev/null | wc -l)
 run "$c" 'rm -rf node_modules'
 after=$(ls "$UNDO_DATA_DIR"/sessions 2>/dev/null | wc -l)
 [[ $before -eq $after ]] && ok "build noise not recorded" || no "build noise not recorded ($before -> $after)"
+
+echo "== a project file in the tree =="
+
+# A directory can say what to leave alone under it, and that reaches the shim
+# through the same UNDO_IGNORE the user file uses. Above that directory the
+# file does not apply, and it may not set anything but the ignore keys: a
+# repository must not be able to point the shim at a library it ships.
+c=$(fresh)
+mkdir -p "$c/repo/src"
+printf 'heavy\n' >"$c/repo/src/big.data"
+printf 'light\n' >"$c/repo/src/small.txt"
+printf 'heavy\n' >"$c/big.data"
+printf 'ignore = big.data\n' >"$c/repo/.undo.conf"
+( unset UNDO_NO_PROJECT && cd "$c/repo" && "$bin" config --sh 2>/dev/null ) |
+    grep -q "UNDO_IGNORE=.*big.data" &&
+    ok "a project file reaches the shim through UNDO_IGNORE" ||
+    no "a project file reaches the shim through UNDO_IGNORE"
+( unset UNDO_NO_PROJECT && cd "$c/repo" && "$bin" config 2>/dev/null ) |
+    grep -q "^  and from $c/repo/.undo.conf" &&
+    ok "undo config names the project file it applied" ||
+    no "undo config names the project file it applied"
+( unset UNDO_NO_PROJECT && cd "$c/repo" && "$bin" config 2>/dev/null ) |
+    grep -q "project $c/repo/.undo.conf:1" &&
+    ok "the ignore line is attributed to it" ||
+    no "the ignore line is attributed to it"
+( unset UNDO_NO_PROJECT
+run "$c/repo" 'printf x >> src/big.data; printf y >> src/small.txt' )
+j="$UNDO_DATA_DIR/sessions/$("$bin" list --json | python3 -c 'import json,sys; print(json.load(sys.stdin)[0]["id"])')/journal"
+grep -q 'big\.data' "$j" && no "the project ignore pattern keeps the file out" ||
+    ok "the project ignore pattern keeps the file out"
+grep -q 'small\.txt' "$j" && ok "the rest of the tree is still captured" ||
+    no "the rest of the tree is still captured"
+( unset UNDO_NO_PROJECT
+run "$c" 'printf x >> big.data' )
+j="$UNDO_DATA_DIR/sessions/$("$bin" list --json | python3 -c 'import json,sys; print(json.load(sys.stdin)[0]["id"])')/journal"
+grep -q 'big\.data' "$j" && ok "the file above the project does not apply there" ||
+    no "the file above the project does not apply there"
+( unset UNDO_NO_PROJECT && cd "$c/repo" && "$bin" config --sh --ignore 2>/dev/null ) |
+    grep -q "export UNDO_IGNORE='big.data'" &&
+    ok "config --sh --ignore prints that list alone" ||
+    no "config --sh --ignore prints that list alone"
+( unset UNDO_NO_PROJECT && cd "$c" && "$bin" config --sh --ignore 2>/dev/null ) |
+    grep -q "^unset UNDO_IGNORE" &&
+    ok "outside the tree it unsets the list" ||
+    no "outside the tree it unsets the list"
+printf 'data_dir = /tmp/elsewhere\n' >"$c/repo/.undo.conf"
+( unset UNDO_NO_PROJECT && cd "$c/repo" && "$bin" config 2>&1 ) |
+    grep -q "not allowed in a project file" &&
+    ok "a project file may not move the store" ||
+    no "a project file may not move the store"
+
+# the interactive hook learns the list at startup and has to reread it after a
+# `cd`, or the tree you are in would be captured with the settings of the one
+# you left
+home=$work/home-project
+mkdir -p "$home/.config/undo" "$work/proj/sub"
+printf 'data_dir = %s\nshim = %s\n' "$work/proj-store" "$lib" >"$home/.config/undo/undo.conf"
+printf 'ignore = big.data\n' >"$work/proj/.undo.conf"
+printf 'heavy\n' >"$work/proj/sub/big.data"
+printf 'light\n' >"$work/proj/sub/small.txt"
+# `_undo_at_prompt=1` is what a prompt would do between commands; without a
+# prompt the hook stops after the first one, and the point here is the cd. The
+# writes go through a child shell because this one was started before
+# LD_PRELOAD, so its own redirections are not captured (that is `capture_shell`,
+# tested on its own).
+hook_ig=$(cd "$work" && env -u UNDO_DATA_DIR -u UNDO_LIB -u UNDO_IGNORE -u UNDO_CONFIG \
+    -u UNDO_SESSION -u XDG_CONFIG_HOME -u UNDO_NO_PROJECT HOME=$home \
+    "PATH=$(dirname "$bin"):$PATH" bash -c '
+    source "$1"
+    _undo_at_prompt=1
+    cd proj/sub
+    _undo_at_prompt=1
+    sh -c "printf a >> big.data"
+    _undo_at_prompt=1
+    sh -c "printf b >> small.txt"
+    printf "%s" "${UNDO_IGNORE-}"' _ "$here/shell/undo.bash" 2>/dev/null)
+[[ $hook_ig == "big.data" ]] && ok "the hook rereads the list after cd" ||
+    no "the hook rereads the list after cd (got '$hook_ig')"
+journals=$(cat "$work/proj-store"/sessions/*/journal 2>/dev/null)
+grep -q 'big\.data' <<<"$journals" && no "and the tree's own pattern is what applied" ||
+    ok "and the tree's own pattern is what applied"
+grep -q 'small\.txt' <<<"$journals" && ok "the rest of that tree is captured" ||
+    no "the rest of that tree is captured"
 
 echo "== redo toggles =="
 c=$(fresh)

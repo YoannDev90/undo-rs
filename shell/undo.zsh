@@ -51,6 +51,13 @@ _undo_preexec() {
     # never instrument undo itself
     [[ $cmd == undo(|' '*) ]] && return 0
 
+    # the ignore list changes with the directory: a `.undo.conf` in the tree
+    # applies to the commands run there and not to the ones above it
+    if [[ ${_undo_conf_dir-} != $PWD ]]; then
+        _undo_conf_dir=$PWD
+        eval "$(command undo config --sh --ignore 2>/dev/null)"
+    fi
+
     local id=${EPOCHREALTIME/./}    # sortable: seconds + microseconds
     local dir=$UNDO_DATA_DIR/sessions/$id
     command mkdir -p -- $dir/data 2>/dev/null || return 0

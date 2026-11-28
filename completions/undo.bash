@@ -38,9 +38,9 @@ _undo() {
     uninstall) COMPREPLY=($(compgen -W "--purge $flags" -- "$cur")) ;;
     config)
         if [[ $COMP_CWORD -eq 2 ]]; then
-            COMPREPLY=($(compgen -W "path init check edit --sh --fish" -- "$cur"))
+            COMPREPLY=($(compgen -W "path init check edit --sh --fish --ignore" -- "$cur"))
         else
-            COMPREPLY=($(compgen -W "--sh --fish --force --quiet" -- "$cur"))
+            COMPREPLY=($(compgen -W "--sh --fish --ignore --force --quiet" -- "$cur"))
         fi
         ;;
     restore | uncheckpoint) COMPREPLY=($(compgen -W "$(_undo_checkpoints)" -- "$cur")) ;;

@@ -41,6 +41,7 @@ complete -c undo -n "__fish_seen_subcommand_from uninstall" -l purge -d 'also de
 complete -c undo -n "__fish_seen_subcommand_from config" -a "path init check edit" -d 'config action'
 complete -c undo -n "__fish_seen_subcommand_from config" -l sh -d 'print export lines'
 complete -c undo -n "__fish_seen_subcommand_from config" -l fish -d 'print set -gx lines'
+complete -c undo -n "__fish_seen_subcommand_from config" -l ignore -d 'print the ignore list alone'
 complete -c undo -n "__fish_seen_subcommand_from config" -l force -d 'overwrite an existing file'
 complete -c undo -n "__fish_seen_subcommand_from config" -l quiet -d 'say nothing'
 complete -c undo -l help -s h -d 'print usage'

@@ -231,6 +231,35 @@ re-execs when it is sourced from `.bashrc`, since a re-exec'd interactive
 bash reads `.bashrc` again but would not read any other file it might have
 been sourced from.
 
+### A file per project
+
+A directory may carry a `.undo.conf` of its own, which applies to the tree
+under it. `undo` looks for one from the working directory upward, and the
+nearest one wins; a monorepo can therefore leave one project's build output
+alone without moving the settings of the others:
+
+```text
+# ~/src/bigrepo/.undo.conf
+ignore = corpus:snapshots
+```
+
+Such a file may set only `ignore`, `ignore_file` and `default_ignore`. The
+rest is refused with a line number, and that is a security decision rather
+than a taste one: a project file arrives with a clone, and `shim` would let a
+repository point `LD_PRELOAD` at a library it ships, `data_dir` would let it
+move or fill the store, and the size limits would let it stop keeping
+anything -- silently, because a skipped file looks exactly like a file that
+never changed. What a repository may say is what to leave alone.
+
+`undo config` shows the project files it applied and attributes each key to
+the file and line that set it. The shell hooks reread the ignore list after a
+`cd` (`undo config --sh --ignore`, or `--fish --ignore`), so walking into a
+project applies its file to the commands run there, and walking out of it
+stops. A settings edit while you stay in the same directory takes effect at
+the next `cd` or the next shell. `UNDO_NO_PROJECT=1` turns the search off,
+which is what the test suite does so that a `.undo.conf` above `/tmp` cannot
+change what it is testing.
+
 ## Differences from the Go implementation
 
 Four things are deliberately not a straight translation.

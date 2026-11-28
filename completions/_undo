@@ -68,6 +68,7 @@ _undo() {
             else
                 _arguments '--sh[print export lines for a shell]' \
                     '--fish[print set -gx lines for fish]' \
+                    '--ignore[print the ignore list alone]' \
                     '--force[overwrite an existing file]' \
                     '--quiet[say nothing]'
             fi
