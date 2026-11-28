@@ -77,6 +77,17 @@ curl -fsSL https://raw.githubusercontent.com/YoannDev90/undo-rs/main/bootstrap.s
     | sh -s -- --version v0.1.0
 ```
 
+A private fork, or any mirror, is the same two knobs as the test uses:
+`UNDO_REPO=me/undo` names it, and `UNDO_RELEASE_BASE` overrides where the
+tarballs live. GitHub's own `releases/download/...` URL answers 404 for a
+private repository whatever token you send -- only its API reaches the bytes --
+so for a private release, pull it first and install from the directory:
+
+```sh
+gh release download v0.1.0 -D dist/published/v0.1.0
+UNDO_RELEASE_BASE=file://$PWD/dist/published ./install.sh --version v0.1.0
+```
+
 `--prefix DIR` (or `PREFIX=DIR`) installs somewhere else, and four variables
 point the whole thing at a mirror or at a local directory, which is also how
 the test runs it: `UNDO_REPO`, `UNDO_LATEST_URL`, `UNDO_RAW_BASE` (the tag's

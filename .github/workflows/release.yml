@@ -138,21 +138,43 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          # Re-running a release has to be possible: the first attempt can die
+          # after the release exists, and then the assets have to be replaced
+          # rather than the whole job refused.
           gh release create "$GITHUB_REF_NAME" dist/* \
-            --title "$GITHUB_REF_NAME" --generate-notes --verify-tag
+            --title "$GITHUB_REF_NAME" --generate-notes --verify-tag ||
+            gh release upload "$GITHUB_REF_NAME" dist/* --clobber
 
-      # Alpine is where the musl branch of install.sh's libc detection has to
-      # pick the right asset, so both pairs are installed back from the
-      # release: one on the runner, one in the container.
+      # What the next steps install is the *published* assets, pulled back with
+      # `gh` rather than over the browser download URL. That URL is 404 for a
+      # private repository whatever token is sent -- only the API reaches the
+      # bytes -- and whether this repository is public is not something a
+      # release job should depend on. install.sh is then pointed at the files
+      # with UNDO_RELEASE_BASE, which is the same knob tests/release.sh uses,
+      # so the download, the checksum and the unpack are still exercised.
+      - name: Pull the published assets back
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p "dist/published/$GITHUB_REF_NAME"
+          gh release download "$GITHUB_REF_NAME" -D "dist/published/$GITHUB_REF_NAME"
+          ls -l "dist/published/$GITHUB_REF_NAME"
+
       - name: Install the published release on glibc
+        env:
+          UNDO_RELEASE_BASE: file://${{ github.workspace }}/dist/published
         run: |
           ./install.sh --version "$GITHUB_REF_NAME" --prefix /tmp/rel
           /tmp/rel/bin/undo --version
           /tmp/rel/bin/undo config path
+          /tmp/rel/bin/undo doctor | head -5
 
+      # Alpine is where the musl branch of install.sh's libc detection has to
+      # pick the right asset, so the other pair is installed in a container.
       - name: Install the published release on musl
         run: |
-          docker run --rm -v "$PWD":/src -w /src -e HOME=/tmp/home \
+          docker run --rm -v "$PWD":/src -v "$PWD/dist/published":/published:ro \
+            -w /src -e HOME=/tmp/home -e UNDO_RELEASE_BASE=file:///published \
             rust:alpine sh -c '
               set -e
               apk add --no-cache bash curl coreutils >/dev/null
@@ -160,12 +182,3 @@ jobs:
               /tmp/rel/bin/undo --version
               readelf -d /tmp/rel/lib/undo/libundo.so | grep -q libc.musl-
             ' "$GITHUB_REF_NAME"
-
-      # The one step that proves the release is installable: download it back
-      # from the release, check the checksum, unpack, install, run.
-      - name: Install the published release the way a user does
-        run: |
-          ./install.sh --version "$GITHUB_REF_NAME" --prefix /tmp/rel
-          /tmp/rel/bin/undo --version
-          /tmp/rel/bin/undo config path
-          /tmp/rel/bin/undo doctor | head -5
