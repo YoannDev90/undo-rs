@@ -234,10 +234,15 @@ and `undo doctor` reports how many are waiting.
 **Sparse files.** A backup taken by copy asks `SEEK_DATA`/`SEEK_HOLE` for the
 source's extents, so a mostly-empty file costs only its real blocks and undo
 gives the holes back instead of a fully allocated copy of zeros.
-`fallocate` with `PUNCH_HOLE`, `ZERO_RANGE`, `COLLAPSE_RANGE` or
-`INSERT_RANGE` deletes or moves data without a `write` or `truncate` to hang
-it on, so it is captured as a `mod`: the file is saved first, then swapped
-back. Plain allocation changes no content and is left alone. Sparse files
+`fallocate` deletes or moves data without a `write` or a `truncate` to hang
+it on. A punch or a zero range only clears a window, so only that window is
+saved, extent by extent: a 4 MiB file with 64 KiB punched costs 64 KiB in the
+session, and undo writes the window back with its holes and truncates the
+file if the call had grown it. The other two modes move data around and have
+no window to blame, so `COLLAPSE_RANGE` and `INSERT_RANGE` still take a whole
+copy. Plain allocation changes no content and is left alone. One case is
+skipped on purpose: when the session already holds a full copy of the file,
+that copy restores the window too, so no second backup is taken. Sparse files
 skip the content store, whose copy is a plain write of the logical bytes and
 would fill their holes back in.
 
