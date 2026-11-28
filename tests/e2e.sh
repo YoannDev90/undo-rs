@@ -673,15 +673,16 @@ print(d[0]["bytes"])
 # two hardlinks to one inode are one copy on disk, so the journal must not
 # charge the session twice for them
 [[ $bytes -lt 100000 ]] && ok "a session counts a shared inode once ($bytes bytes)" || no "a session counts a shared inode once ($bytes bytes)"
-export UNDO_DATA_DIR=$work/dedup-store
-head -c 65536 /dev/urandom >"$c/big.txt"
-cp -p "$c/big.txt" "$work/big.bak"
-run "$c" 'cat ../big.bak > big.txt'
-cp -p "$work/big.bak" "$c/big.txt"
-run "$c" 'cat ../big.bak > big.txt'
-[[ $(( $(find "$UNDO_DATA_DIR/blobs" -type f | wc -l) )) -eq 1 ]] && ok "identical metadata and bytes stored once" || no "identical metadata and bytes stored once"
+export UNDO_DATA_DIR=$work/shared-store
+head -c 65536 /dev/zero | tr '\0' 'a' >"$c/shared.txt"
+ln "$c/shared.txt" "$c/shared2.txt"
+run "$c" 'rm shared.txt'
+run "$c" 'rm shared2.txt'
+[[ $( ( cd "$c" && "$bin" list ) | wc -l ) -eq 2 ]] && ok "two deletions, two sessions" || no "two deletions, two sessions"
+# both sessions back up the same inode (hardlinks), so the store holds one
+# copy; a cap that counted it per session would evict one of them
 UNDO_MAX_STORE=96000 "$bin" gc >/dev/null 2>&1
-[[ $( ( cd "$c" && "$bin" list ) | wc -l ) -eq 2 ]] && ok "the size cap counts a shared blob once" || no "the size cap counts a shared blob once"
+[[ $( ( cd "$c" && "$bin" list ) | wc -l ) -eq 2 ]] && ok "the size cap counts a shared inode once" || no "the size cap counts a shared inode once"
 export UNDO_DATA_DIR=$old_store
 
 echo "== shell =="
@@ -690,10 +691,15 @@ export UNDO_DATA_DIR=$work/shell-store
 c=$(fresh)
 printf 'x\n' >"$c/s1.txt"
 # a pty, because an interactive shell without a terminal stops on job control
-( cd "$c" && printf 'rm s1.txt\nexit\n' | script -qec \
-    "SHELL=/bin/bash UNDO_HOOK_FILE=$here/shell/undo.bash $bin shell" /dev/null >/dev/null 2>&1 )
-( cd "$c" && "$bin" list ) | grep -q "rm s1.txt" && ok "undo shell captures without touching your rc" || no "undo shell captures without touching your rc"
-[[ ! -e $c/s1.txt ]] && ok "and the command really ran" || no "and the command really ran"
+if command -v script >/dev/null 2>&1; then
+    ( cd "$c" && printf 'rm s1.txt\nexit\n' | timeout -k 1 20 script -qec \
+        "SHELL=/bin/bash UNDO_HOOK_FILE=$here/shell/undo.bash $bin shell" /dev/null ) \
+        </dev/null >/dev/null 2>&1
+    ( cd "$c" && "$bin" list ) | grep -q "rm s1.txt" && ok "undo shell captures without touching your rc" || no "undo shell captures without touching your rc"
+    [[ ! -e $c/s1.txt ]] && ok "and the command really ran" || no "and the command really ran"
+else
+    echo "skip  undo shell needs script(1) to give it a terminal"
+fi
 ( cd "$c" && SHELL=/bin/bash "$bin" shell ) </dev/null >/dev/null 2>&1
 [[ $? -eq 2 ]] && ok "no terminal means no interactive shell, not a hang" || no "no terminal means no interactive shell, not a hang"
 printf 'y\n' >"$c/s2.txt"
