@@ -1,0 +1,41 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>terminal</title>
+<style>
+  html, body { margin: 0; background: transparent; }
+  .card {
+    width: {{W}}px; height: {{H}}px; box-sizing: border-box;
+    background: #0d1014; border: 1px solid #23282e; border-radius: 14px;
+    overflow: hidden; display: flex; flex-direction: column;
+  }
+  .bar {
+    height: 40px; flex: 0 0 auto; display: flex; align-items: center; gap: 8px;
+    padding: 0 16px; background: #11151a; border-bottom: 1px solid #23282e;
+    font: 13px "DejaVu Sans Mono", monospace; color: #6f7b87;
+  }
+  .dot { width: 11px; height: 11px; border-radius: 50%; }
+  .title { margin-left: 8px; }
+  pre {
+    margin: 0; padding: 18px 22px; flex: 1 1 auto;
+    color: #c8d0d8; white-space: pre;
+    font: 15px/1.62 "DejaVu Sans Mono", monospace;
+  }
+  .prompt { color: #f0a05a; }
+  .cmd { color: #f2efe9; }
+  .deleted { color: #ff8b82; }
+  .created { color: #7ee787; }
+  .moved { color: #79c0ff; }
+  .modified { color: #e3b341; }
+  .ok { color: #7ee787; }
+  .note { color: #6f7b87; }
+  .hl { color: #f0a05a; }
+</style>
+<div class="card">
+  <div class="bar">
+    <span class="dot" style="background:#ff5f57"></span>
+    <span class="dot" style="background:#febc2e"></span>
+    <span class="dot" style="background:#28c840"></span>
+    <span class="title">{{TITLE}}</span>
+  </div>
+  <pre>{{BODY}}</pre>
+</div>

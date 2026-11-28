@@ -53,13 +53,21 @@ published release the way a user would. A release needs no changelog file:
   `curl` it is the whole one-line install, so with no `--version` and no tree
   it resolves the newest release from the `releases/latest` redirect and takes
   `install.sh` from that tag.
+- `docs/assets/` — the banner and the two README screenshots. The PNGs are
+  what GitHub shows; their sources are the HTML in `docs/assets/src/`, and
+  `make assets` re-renders them with chromium. The screenshots are not mockups:
+  `build.py` runs `target/release/undo` in `/tmp/undo-shot/app` and paints that
+  output, so a rerun produces the same picture on any machine. `banner.png` is
+  1280×640, the size GitHub asks for in Settings → Social preview, which is the
+  one part of this that has to be uploaded by hand.
 - `README.md` — a front page: what it is, install, the everyday verbs, and a
   link per subject. Reference material lives in `docs/`, one file per subject
   (`commands`, `configuration`, `capture`, `internals`, `design`, `install`,
   `testing`, `performance`, `mcp`, `extending`). Moving a section there means
   leaving a link behind and keeping the anchors working: `tests/release.sh`
-  builds a tarball from `packaging/dist.sh`, which ships `docs/` because the
-  README's links would be dead without it.
+  builds a tarball from `packaging/dist.sh`, which ships `docs/*.md` because
+  the README's links would be dead without it. The images under
+  `docs/assets/` stay out: a tarball is not a web page.
 
 ## Rules for the shim
 

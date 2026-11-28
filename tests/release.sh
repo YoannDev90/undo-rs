@@ -85,6 +85,16 @@ for f in undo libundo.so install.sh shell/undo.bash completions/_undo README.md 
     [[ $listing == *"undo-$ver-$target/$f"* ]] && ok "it carries $f" || no "it carries $f"
 done
 [[ $listing != *"/target/"* ]] && ok "it carries no build tree" || no "it carries no build tree"
+[[ $listing != *".png"* ]] && ok "it leaves the README images out" || no "it leaves the README images out"
+
+# The README embeds the banner and the screenshots, which dist.sh does not
+# ship: what matters is that the files they point at exist in the tree.
+missing=
+for img in $(grep -o 'src="docs/[^"]*"' README.md | cut -d'"' -f2); do
+    [ -f "$img" ] || missing="$missing $img"
+done
+[ -z "$missing" ] && ok "every image the README embeds is there" ||
+    no "missing image:$missing"
 
 # ------------------------------------------------------------- installed it
 

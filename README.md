@@ -1,6 +1,18 @@
 # undo (Rust)
 
-[![CI](https://github.com/YoannDev90/undo-rs/actions/workflows/ci.yml/badge.svg)](https://github.com/YoannDev90/undo-rs/actions/workflows/ci.yml)
+<p align="center">
+  <img src="docs/assets/banner.png" width="100%" alt="undo: revert what the last command did to your filesystem">
+</p>
+
+<p align="center">
+  <a href="https://github.com/YoannDev90/undo-rs/actions/workflows/ci.yml"><img
+     src="https://github.com/YoannDev90/undo-rs/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="https://github.com/YoannDev90/undo-rs/releases"><img
+     src="https://img.shields.io/github/v/release/YoannDev90/undo-rs?color=f0a05a&label=release" alt="Release"></a>
+  <img src="https://img.shields.io/github/license/YoannDev90/undo-rs?color=f0a05a" alt="MIT">
+  <img src="https://img.shields.io/badge/rust-1.85%2B-f0a05a?logo=rust&logoColor=0b0d10" alt="Rust 1.85 or newer">
+  <img src="https://img.shields.io/badge/linux-x86__64%20%C2%B7%20aarch64%20%C2%B7%20musl-2b3036" alt="Linux x86_64, aarch64, musl">
+</p>
 
 Revert what the last shell command did to the filesystem.
 
@@ -14,6 +26,10 @@ $ rm x
 $ undo
 $ cat x          # back
 ```
+
+<p align="center">
+  <img src="docs/assets/shot-undo.png" width="100%" alt="undo run captures four changes; undo lists them and restores all four">
+</p>
 
 ## Install
 
@@ -64,6 +80,14 @@ and `undo uninstall`.
 | `undo mcp` | serve the store to an agent over MCP |
 
 Every verb and flag is in [commands.md](docs/commands.md).
+
+The journal is a readable log: one line per command, what it changed, how much
+space the backups take, and whether the session can still be reverted (`[--]`)
+or was already undone (`[-u]`).
+
+<p align="center">
+  <img src="docs/assets/shot-log.png" width="100%" alt="undo log: a moved file that can still be reverted, and an rm -rf src that was already undone">
+</p>
 
 ## How it works
 

@@ -3,7 +3,7 @@ PREFIX ?= $(HOME)/.local
 DESTDIR ?=
 CARGO ?= cargo
 
-.PHONY: all build test e2e differential completions bootstrap dist release-test musl install uninstall clean
+.PHONY: all build test e2e differential completions bootstrap dist release-test musl install uninstall clean assets
 
 all: build
 
@@ -13,6 +13,11 @@ build:
 # Needs zsh and fish; the script says so instead of passing quietly.
 completions:
 	bash tests/completions.sh
+
+# The banner and the two screenshots in the README, rendered from the HTML in
+# docs/assets/src with chromium, over the real output of the release build.
+assets: build
+	./docs/assets/build.py
 
 # The install path for a machine that has nothing: a dry run per package
 # manager, then Alpine and Debian for real. The containers need docker and a
