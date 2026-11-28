@@ -330,16 +330,29 @@ the shim still depend on `libc` alone.
 The interesting extensions are the ones the current architecture cannot do,
 not more CLI verbs.
 
-**1. Capture that does not need libc.** `LD_PRELOAD` is why Go binaries and
-`sudo` are invisible. An `eBPF` collector on the `openat`/`unlink`/`rename`
-tracepoints (via [`aya`](https://aya-rs.dev)) or a `fanotify` listener would
-see every process on the machine, with no injection at all. Rust is the
-reason this is now one project instead of two: the loader and the BPF
-program are the same toolchain. Ship it as an opt-in mode
-(`undo capture --mode=ebpf`) and keep `LD_PRELOAD` as the cheap default.
-Note that `kernel.unprivileged_bpf_disabled=2` is the default on most
-distros now, so this mode needs `CAP_BPF` and is a root-installed feature,
-not something the one-liner installer can hand you.
+**1. Capture that does not need libc.** Not written, and deliberately so:
+`LD_PRELOAD` is why Go binaries and `sudo` are invisible, and an eBPF
+collector would close that, but a collector that cannot be run and tested
+is worse than none. `undo doctor` now probes the whole path instead of
+promising it: kernel release, BTF, `unprivileged_bpf_disabled`, `CAP_BPF`
+and `CAP_SYS_ADMIN`, and finally a real `bpf(BPF_MAP_CREATE)` — the only
+answer that matters. On a normal container that reads
+`bpf capture unavailable (bpf(BPF_MAP_CREATE): EPERM (no CAP_BPF),
+unprivileged_bpf_disabled=2, ...)`, which is the state of every CI runner
+and most laptop shells.
+
+The shape it would take: an `aya` program attached to `vfs_unlink`,
+`vfs_rename`, `vfs_write` and the open path, filtering on a cgroup or on the
+process tree of the hooked shell, with paths resolved in userspace from
+`/proc/<pid>/fd` and `d_path` on the dentry the way `bpftrace` does. Every
+event goes through the same journal ops the shim writes, so the store, the
+replayer and the CLI do not change at all — only the producer does. The
+backup still has to happen before the write, which is why the write-side
+hooks need a `BPF_PROG_TYPE_LSM` hook (`file_permission`) that can block
+until userspace answers, or a `fanotify` permission event; tracepoints alone
+can only report after the fact. That, the `CAP_BPF` requirement, and the
+root-installed loader are the reason this stays an opt-in mode
+(`undo capture --mode=ebpf`) rather than the default.
 
 **2. A content-addressed store.** In: a dense copy lands in
 `blobs/<xx>/<sha256>` and is hardlinked into the session, so identical bytes

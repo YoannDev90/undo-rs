@@ -218,6 +218,7 @@ if ( cd "$c" && "$bin" doctor ) >/dev/null 2>&1; then
 else
     no "doctor passes"
 fi
+( cd "$c" && "$bin" doctor ) 2>&1 | grep -q "bpf capture" && ok "doctor probes bpf capture" || no "doctor probes bpf capture"
 
 echo "== gc keeps the newest session =="
 c=$(fresh)

@@ -1,6 +1,7 @@
 //! undo -- revert what the last command did to the filesystem.
 
 mod diff;
+mod ebpf;
 mod mcp;
 
 use std::env;
@@ -1110,6 +1111,13 @@ fn cmd_doctor() -> i32 {
             human(bytes),
             orphaned
         );
+    }
+
+    let bpf = ebpf::probe();
+    if bpf.usable {
+        println!("  ok    bpf capture available ({})", bpf.reason);
+    } else {
+        println!("  warn  bpf capture unavailable ({})", bpf.reason);
     }
 
     let shim = find_shim();
