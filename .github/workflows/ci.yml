@@ -10,6 +10,24 @@ env:
   RUSTFLAGS: -D warnings
 
 jobs:
+  # Formatting and lints: the cheapest job, so it fails first and the rest of
+  # the matrix does not run for a missing semicolon. `-D warnings` is already
+  # in the workflow env; clippy adds its own set on top of the compiler's.
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Format
+        run: cargo fmt --check
+
+      - name: Clippy
+        run: cargo clippy --all-targets --locked -- -D warnings
+
   test:
     runs-on: ubuntu-latest
     steps:
@@ -18,9 +36,6 @@ jobs:
         with:
           components: rustfmt
       - uses: Swatinem/rust-cache@v2
-
-      - name: Format
-        run: cargo fmt --check
 
       - name: Build
         run: cargo build --release --locked

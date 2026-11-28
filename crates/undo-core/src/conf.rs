@@ -743,11 +743,10 @@ mod tests {
     #[test]
     fn bools_accept_words_and_digits() {
         assert!(
-            parse("default_ignore = off\n")
+            !parse("default_ignore = off\n")
                 .unwrap()
                 .settings
                 .default_ignore
-                == false
         );
         assert!(
             parse("capture_shell = yes\n")

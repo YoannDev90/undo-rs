@@ -1,0 +1,86 @@
+name: Something was not undone
+description: A command changed files and undo did not put them back, or put them back wrong
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        The one thing that makes this report answerable is the pair of them: what
+        the command did, and what `undo` said about it afterwards. `undo doctor`
+        covers the other half of the answers.
+
+        Please do not paste the contents of your home directory. `undo log` plus
+        the two or three journal lines involved are enough.
+
+  - type: input
+    id: version
+    attributes:
+      label: undo --version
+      placeholder: undo 0.1.0
+    validations:
+      required: true
+
+  - type: textarea
+    id: doctor
+    attributes:
+      label: undo doctor
+      description: Paste the output. A `warn` line is not a bug by itself, but it changes the answer.
+      render: text
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: What you ran, and what undo did
+      description: |
+        The smallest sequence that shows it. If the journal is involved, include
+        the lines for the session -- `undo log` gives the id, `undo show <id>` the
+        entries.
+      render: console
+      placeholder: |
+        $ undo run -- mv notes.md draft.md
+        undo: captured 1 change, run 'undo' to revert
+        $ undo -y
+        ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected instead
+    validations:
+      required: true
+
+  - type: dropdown
+    id: captured
+    attributes:
+      label: Was the change captured at all?
+      description: A missing line in `undo log` and a wrong replay are different bugs.
+      options:
+        - It was captured but the revert is wrong
+        - It was not captured at all
+        - Not sure
+    validations:
+      required: true
+
+  - type: input
+    id: system
+    attributes:
+      label: Distribution, libc and filesystem
+      description: |
+        e.g. Debian 12, glibc 2.36, ext4. The filesystem matters: reflinks, overlay
+        and network filesystems each behave differently here.
+      placeholder: Debian 12, glibc 2.36, ext4
+    validations:
+      required: true
+
+  - type: input
+    id: shell
+    attributes:
+      label: Shell and how it was armed
+      description: The hook (bash, zsh, fish), `undo run`, `undo shell`, or `undo mcp`.
+      placeholder: bash 5.2, sourced ~/.local/share/undo/undo.bash
+    validations:
+      required: false

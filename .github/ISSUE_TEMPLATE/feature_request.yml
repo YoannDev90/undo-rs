@@ -1,0 +1,47 @@
+name: An idea, or a change you want
+description: A verb that should exist, an interface that should be different, a distribution that should install
+labels: [enhancement]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What you were trying to do
+      description: |
+        The situation, not the fix you have in mind. "I wanted to get back to the
+        state before a `make test`" is more useful than "add a flag to checkpoint".
+    validations:
+      required: true
+
+  - type: textarea
+    id: today
+    attributes:
+      label: What you do today instead
+      description: The workaround, if there is one. It says how much the change is worth.
+    validations:
+      required: false
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Where it lands
+      options:
+        - The journal or the store
+        - Capture (the shim)
+        - The CLI verbs
+        - Configuration
+        - Install, packages, packaging
+        - The MCP server
+        - Documentation
+        - Not sure
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: checked
+    attributes:
+      label: Before opening
+      options:
+        - label: I read `docs/extending.md`, which lists what is left on purpose and what was tried
+          required: true
+        - label: I searched the open issues for the same idea
+          required: true

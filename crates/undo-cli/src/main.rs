@@ -1642,11 +1642,11 @@ fn cmd_config_show(json: bool) -> i32 {
     let rows = conf::KEYS
         .iter()
         .map(|k| {
-            let mut origin = loaded.origin(*k).to_string();
-            if loaded.origin(*k) == conf::Origin::Env {
+            let mut origin = loaded.origin(k).to_string();
+            if loaded.origin(k) == conf::Origin::Env {
                 let i = conf::KEYS.iter().position(|x| x == k).unwrap_or(0);
                 origin = format!("env {}", conf::ENV[i]);
-            } else if loaded.origin(*k) == conf::Origin::Project {
+            } else if loaded.origin(k) == conf::Origin::Project {
                 if let Some((file, line)) = loaded.project_line(k) {
                     origin = format!("{origin} {}:{line}", file.display());
                 }

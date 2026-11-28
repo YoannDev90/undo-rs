@@ -13,6 +13,15 @@ UNDO_C_SHIM=/path/to/undo/shim/undo_shim.c \
   sh tests/differential.sh   # journal parity with the C shim; skips if absent
 ```
 
+`make lint` is `cargo fmt --check` then clippy over all targets at
+`-D warnings`; it and `make test` are the two things CI runs first, as separate
+jobs. The shim allows three lints at the crate level (`missing_safety_doc`,
+`unnecessary_cast`, `too_many_arguments`) for reasons written at the head of
+`crates/undo-shim/src/lib.rs`; anywhere else a warning is a red build, and an
+`#[allow]` carries its reason on the spot. A new stable clippy may add a lint
+and turn `main` red on a day nothing changed -- fix it or allow it, do not
+lower the gate.
+
 `make test` runs the unit tests, a debug build, `tests/e2e.sh` and
 `tests/release.sh`. `tests/e2e.sh` honours `UNDO_BIN` and `UNDO_LIB`, so CI
 points it at the release artifacts.
@@ -60,6 +69,13 @@ published release the way a user would. A release needs no changelog file:
   output, so a rerun produces the same picture on any machine. `banner.png` is
   1280×640, the size GitHub asks for in Settings → Social preview, which is the
   one part of this that has to be uploaded by hand.
+- `CONTRIBUTING.md` — setup, the suites to run, the four invariants a patch
+  must not break, and the shape of a commit. `SECURITY.md` is the report a shim
+  or a replay bug goes to, and lists the trust boundaries (journal, MCP input,
+  `.undo.conf`); `CODE_OF_CONDUCT.md` is the Contributor Covenant, unmodified
+  except for the contact. `.github/ISSUE_TEMPLATE/` has the three forms --
+  revert wrong, capture gap, idea -- and the bug form asks for `undo doctor`
+  for the same reason the doctor exists.
 - `README.md` — a front page: what it is, install, the everyday verbs, and a
   link per subject. Reference material lives in `docs/`, one file per subject
   (`commands`, `configuration`, `capture`, `internals`, `design`, `install`,

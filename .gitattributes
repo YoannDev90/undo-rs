@@ -1,0 +1,13 @@
+* text=auto eol=lf
+
+# A CRLF here is a `bash\r: not found` for whoever downloads the tarball, and
+# the script is executed straight from a pipe by the one-line install.
+*.sh text eol=lf
+bootstrap.sh text eol=lf
+install.sh text eol=lf
+
+# Rendered by make assets, read as bytes.
+*.png binary
+
+# The journal fixtures are compared byte for byte by tests/differential.sh.
+tests/fixtures/** -text

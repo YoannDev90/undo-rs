@@ -157,6 +157,18 @@ under qemu. The journal and the session layout are the original's byte for
 byte, so the Go implementation reads a store written here and the other way
 round.
 
+## Contributing
+
+The build is `cargo build --release`; `make lint` and `make test` are what CI
+runs. [CONTRIBUTING.md](CONTRIBUTING.md) has the setup, the suites, and the four
+rules that are not style preferences -- the journal stays byte-compatible with
+the C original, nothing in the shim allocates or panics, the three targets keep
+building, and `docs/` carries the reference.
+
+Bugs and capture gaps have an issue form. A security problem goes to
+[SECURITY.md](SECURITY.md) instead, privately. What is missing on purpose is in
+[extending.md](docs/extending.md).
+
 ## License
 
 MIT. The journal format, the session layout and the shell hooks are adapted

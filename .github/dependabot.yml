@@ -1,0 +1,22 @@
+version: 2
+updates:
+  # The dependency tree is small on purpose; this keeps it current without a
+  # PR per crate. Patch and minor bumps land together, a major one on its own.
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+    open-pull-requests-limit: 5
+    groups:
+      patch-and-minor:
+        update-types: [patch, minor]
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+    open-pull-requests-limit: 3
+    groups:
+      actions:
+        patterns: ["*"]

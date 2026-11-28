@@ -1,0 +1,54 @@
+name: Something that should be captured is not
+description: A destructive call or filesystem operation that undo lets through
+labels: [capture]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        [capture.md](https://github.com/YoannDev90/undo-rs/blob/main/docs/capture.md)
+        lists what is intercepted and what gets past it on purpose. If what you
+        found is on that second list, the issue is still useful -- it just is not a
+        bug, and the answer will point at the reason.
+
+  - type: input
+    id: operation
+    attributes:
+      label: The call, or the program that makes it
+      description: The libc function if you know it, otherwise the command that loses the data.
+      placeholder: renameat2 with RENAME_EXCHANGE, via rsync
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: Smallest reproducer
+      description: How you noticed, ideally a few lines that lose a file.
+      render: console
+    validations:
+      required: true
+
+  - type: textarea
+    id: journal
+    attributes:
+      label: What the journal says
+      description: "`undo log` for the session, and `undo show <id>` if there is one. A session that exists but is empty is a different bug from none at all."
+      render: text
+    validations:
+      required: false
+
+  - type: input
+    id: traces
+    attributes:
+      label: Did you check with strace?
+      description: "`strace -f -e trace=file <cmd>` says which calls actually happened. Nice to have, not required."
+    validations:
+      required: false
+
+  - type: input
+    id: system
+    attributes:
+      label: Distribution, libc and filesystem
+      placeholder: Alpine 3.20, musl 1.2.5, btrfs
+    validations:
+      required: true

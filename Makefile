@@ -3,7 +3,7 @@ PREFIX ?= $(HOME)/.local
 DESTDIR ?=
 CARGO ?= cargo
 
-.PHONY: all build test e2e differential completions bootstrap dist release-test musl install uninstall clean assets
+.PHONY: all build lint test e2e differential completions bootstrap dist release-test musl install uninstall clean assets
 
 all: build
 
@@ -24,6 +24,13 @@ assets: build
 # network; an air-gapped sandbox needs UNDO_DOCKER_ARGS="--network host".
 bootstrap:
 	bash tests/bootstrap.sh
+
+# What CI runs first: formatting, then the lints. Clippy is held at
+# `-D warnings`, and the allows in the shim are the three lints that do not
+# describe an interposer -- see the head of crates/undo-shim/src/lib.rs.
+lint:
+	$(CARGO) fmt --check
+	$(CARGO) clippy --all-targets --locked -- -D warnings
 
 test:
 	$(CARGO) test

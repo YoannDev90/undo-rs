@@ -144,9 +144,8 @@ pub fn format_id_time(id: &str) -> String {
     unsafe {
         // not spelled libc::time_t: that alias is deprecated on musl and the
         // supported targets all have a 64-bit time_t
-        let t = secs as i64;
         let mut tm: libc::tm = std::mem::zeroed();
-        if libc::localtime_r(&t, &mut tm).is_null() {
+        if libc::localtime_r(&secs, &mut tm).is_null() {
             return "?".into();
         }
         let mut buf = [0u8; 64];

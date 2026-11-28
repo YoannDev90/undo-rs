@@ -40,11 +40,15 @@ fn handle(line: &str, out: &mut impl Write, subs: &mut Vec<String>) -> Option<St
         Err(_) => return Some(error(&Value::Null, -32700, "parse error")),
     };
     let id = msg.get("id").cloned();
+    // No method is not a call: with an id it is a malformed request and the
+    // peer wants the error back, without one it is a notification to ignore.
+    // `?` is what clippy suggests, and it would drop that error on the floor.
+    #[allow(clippy::question_mark)]
     let Some(method) = msg.get("method").and_then(Value::as_str) else {
         return id.map(|id| error(&id, -32600, "invalid request"));
     };
     // Notifications carry no id and expect no response.
-    let Some(id) = id else { return None };
+    let id = id?;
     let params = msg.get("params").cloned().unwrap_or(Value::Null);
 
     let result = match method {
@@ -199,7 +203,7 @@ fn tools() -> Value {
 fn call_tool(
     params: &Value,
     out: &mut impl Write,
-    subs: &mut Vec<String>,
+    subs: &[String],
 ) -> Result<Value, (i32, String)> {
     let token = params
         .get("_meta")
@@ -234,14 +238,11 @@ fn call_tool(
             push_str(&mut argv, &args, "id", "");
         }
         "undo_revert" => {
-            match str_arg(&args, "id") {
-                Some(id) => {
-                    argv.push("apply".into());
-                    argv.push(id);
-                }
-                // No id: bare `undo` reverts the latest undoable session.
-                None => {}
+            if let Some(id) = str_arg(&args, "id") {
+                argv.push("apply".into());
+                argv.push(id);
             }
+            // No id: bare `undo` reverts the latest undoable session.
             push_flag(&mut argv, &args, "dry_run", "-n");
             push_flag(&mut argv, &args, "force", "--force");
             argv.push("-y".into());

@@ -13,6 +13,16 @@
 // every function here is an `unsafe extern "C"` entry point; wrapping each
 // body again in `unsafe {}` would add noise without adding a check
 #![allow(unsafe_op_in_unsafe_fn)]
+// The interposed functions carry libc's contract, not one of their own: a
+// safety note on each would be a hundred copies of "same as libc's unlink".
+// The casts are what lets this file build where `mode_t`, `off_t` or `size_t`
+// are not the host's width, which is why clippy calls them unnecessary here.
+// The helpers take the parameters the libc calls take.
+#![allow(
+    clippy::missing_safety_doc,
+    clippy::unnecessary_cast,
+    clippy::too_many_arguments
+)]
 
 mod blob;
 mod meta;

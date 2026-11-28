@@ -266,10 +266,11 @@ pub unsafe extern "C" fn futimens(fd: c_int, times: *const libc::timespec) -> c_
     let mut abs = [0u8; PMAX];
     let mut before: libc::stat = unsafe { core::mem::zeroed() };
     let mut have = false;
-    if fd_path(fd, &mut abs).is_some() && !ignored(cbytes(&abs)) {
-        if unsafe { libc::fstat(fd, &mut before) } == 0 {
-            have = true;
-        }
+    if fd_path(fd, &mut abs).is_some()
+        && !ignored(cbytes(&abs))
+        && unsafe { libc::fstat(fd, &mut before) } == 0
+    {
+        have = true;
     }
     let rc = real(fd, times);
     if have {

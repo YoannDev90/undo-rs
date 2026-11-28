@@ -367,9 +367,8 @@ fn splice_back(
         off,
         end - off,
     );
-    match backup {
-        Some(bak) => copy_at(bak, fd, off, end - off)?,
-        None => {}
+    if let Some(bak) = backup {
+        copy_at(bak, fd, off, end - off)?
     }
     // a collapse shortened the file and an insert lengthened it; the saved
     // window holds the size it had, and the copy above keeps holes, so the
