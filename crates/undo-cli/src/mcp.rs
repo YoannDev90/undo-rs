@@ -51,14 +51,18 @@ fn handle(line: &str) -> Option<String> {
                 .unwrap_or(PROTOCOL);
             Ok(json!({
                 "protocolVersion": version,
-                "capabilities": {"tools": {"listChanged": false}},
+                "capabilities": {
+                    "tools": {"listChanged": false},
+                    "resources": {"listChanged": false, "subscribe": false}
+                },
                 "serverInfo": {"name": "undo", "version": crate::VERSION},
-                "instructions": "Filesystem undo store. undo_list and undo_log show what recent commands changed; undo_revert reverts the last one (or the session id given) and undo_restore goes back to a named checkpoint. Every tool runs against the store selected by UNDO_DATA_DIR in this server's environment."
+                "instructions": "Filesystem undo store. undo_list and undo_log show what recent commands changed; undo_revert reverts the last one (or the session id given) and undo_restore goes back to a named checkpoint. undo_run executes a command under the same capture, which is how a caller that is not running inside the hooked shell gets its own changes recorded. Sessions are also exposed as resources (undo://session/<id>). Every tool runs against the store selected by UNDO_DATA_DIR in this server's environment."
             }))
         }
         "ping" => Ok(json!({})),
         "tools/list" => Ok(json!({"tools": tools()})),
-        "resources/list" => Ok(json!({"resources": []})),
+        "resources/list" => Ok(resources()),
+        "resources/read" => read_resource(&params),
         "prompts/list" => Ok(json!({"prompts": []})),
         "tools/call" => call_tool(&params),
         other => Err((-32601, format!("method not found: {other}"))),
@@ -158,6 +162,18 @@ fn tools() -> Value {
             "inputSchema": {"type": "object", "properties": {}}
         },
         {
+            "name": "undo_run",
+            "description": "Run a shell command with this store's capture enabled, then report its output, exit code and session id. Use it for the changes you are about to make yourself: revert with undo_revert and the returned id. The command really runs.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "command": {"type": "string", "description": "Command line, run by sh -c."},
+                    "cwd": {"type": "string", "description": "Working directory; defaults to this server's."}
+                },
+                "required": ["command"]
+            }
+        },
+        {
             "name": "undo_restore",
             "description": "Go back to a named checkpoint: undo the checkpointed command and every newer command still applied, newest first. This is a real, destructive change to the filesystem.",
             "inputSchema": {
@@ -233,6 +249,7 @@ fn call_tool(params: &Value) -> Result<Value, (i32, String)> {
             }
         }
         "undo_checkpoints" => argv.push("checkpoints".into()),
+        "undo_run" => return run_captured(&args),
         "undo_restore" => {
             argv.push("restore".into());
             if let Some(name) = str_arg(&args, "name") {
@@ -253,6 +270,113 @@ fn call_tool(params: &Value) -> Result<Value, (i32, String)> {
     Ok(json!({
         "content": [{"type": "text", "text": text}],
         "isError": code != 0
+    }))
+}
+
+/// Sessions are worth reading as a whole: one resource per session, named
+/// after the command and sorted newest first like `undo list`.
+fn resources() -> Value {
+    let mut items = Vec::new();
+    if let Ok(list) = undo_core::session::list_meta() {
+        for m in list.iter().take(50) {
+            let mut description = format!("{} change(s), {} bytes", m.changes, m.bytes);
+            if m.undone {
+                description.push_str(", undone");
+            }
+            if m.pinned {
+                description.push_str(", pinned");
+            }
+            items.push(json!({
+                "uri": format!("undo://session/{}", m.id),
+                "name": format!("{} {}", m.short_id(), m.cmd),
+                "description": description,
+                "mimeType": "text/plain"
+            }));
+        }
+    }
+    json!({"resources": items})
+}
+
+fn read_resource(params: &Value) -> Result<Value, (i32, String)> {
+    let uri = params
+        .get("uri")
+        .and_then(Value::as_str)
+        .ok_or((-32602, "missing uri".to_string()))?;
+    let Some(id) = uri.strip_prefix("undo://session/") else {
+        return Err((-32602, format!("unknown resource: {uri}")));
+    };
+    let (code, text) = run_undo(&["show".to_string(), id.to_string()]);
+    if code != 0 {
+        return Err((-32602, text.trim().to_string()));
+    }
+    Ok(json!({
+        "contents": [{"uri": uri, "mimeType": "text/plain", "text": text.trim_end()}]
+    }))
+}
+
+/// The one tool that runs something: a command line under the same capture
+/// the shell hook uses, so a caller that lives outside the hooked shell can
+/// record its own work and revert it through `undo_revert`.
+fn run_captured(args: &Value) -> Result<Value, (i32, String)> {
+    let Some(command) = str_arg(args, "command") else {
+        return Err((-32602, "missing command".to_string()));
+    };
+    let Some(shim) = crate::find_shim() else {
+        return Err((-32603, "libundo.so not found; set UNDO_LIB".to_string()));
+    };
+    let s = undo_core::session::create(&format!("sh -c {command}"))
+        .map_err(|e| (-32603, format!("create session: {e}")))?;
+    let mut cmd = Command::new("sh");
+    cmd.arg("-c")
+        .arg(&command)
+        .env("UNDO_SESSION", &s.dir)
+        .env("LD_PRELOAD", crate::preload(&shim))
+        .stdin(Stdio::null());
+    if let Some(dir) = str_arg(args, "cwd") {
+        cmd.current_dir(dir);
+    }
+    let out = match cmd.output() {
+        Ok(o) => o,
+        Err(e) => {
+            let _ = s.remove();
+            return Err((-32603, format!("failed to run: {e}")));
+        }
+    };
+    let _ = s.mark_done();
+    let code = out.status.code().unwrap_or(-1);
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+
+    let (id, changes, bytes) = match undo_core::session::get(&s.id) {
+        Ok(fresh) if !fresh.entries.is_empty() => {
+            (Some(fresh.id.clone()), fresh.entries.len(), fresh.size())
+        }
+        _ => {
+            let _ = s.remove();
+            (None, 0, 0)
+        }
+    };
+
+    let mut text = stdout;
+    if !stderr.is_empty() {
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str(&stderr);
+    }
+    if !text.is_empty() && !text.ends_with('\n') {
+        text.push('\n');
+    }
+    match &id {
+        Some(id) => text.push_str(&format!(
+            "[undo] captured {changes} change(s) in session {id}; undo_revert with that id to revert",
+        )),
+        None => text.push_str("[undo] the command changed nothing that could be captured"),
+    }
+    Ok(json!({
+        "content": [{"type": "text", "text": text}],
+        "structuredContent": {"id": id, "changes": changes, "bytes": bytes, "exit": code},
+        "isError": false
     }))
 }
 

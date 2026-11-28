@@ -961,7 +961,7 @@ fn cmd_purge(yes: bool, force: bool) -> i32 {
 
 // ---------------------------------------------------------------- run
 
-fn find_shim() -> Option<PathBuf> {
+pub(crate) fn find_shim() -> Option<PathBuf> {
     if let Some(p) = env::var_os("UNDO_LIB") {
         if !p.is_empty() {
             return Some(PathBuf::from(p));
@@ -986,7 +986,7 @@ fn find_shim() -> Option<PathBuf> {
 /// The shim first, then whatever else was preloaded. Any libundo.so already
 /// in LD_PRELOAD is dropped: two copies both intercept and record each
 /// other's backups.
-fn preload(shim: &Path) -> OsString {
+pub(crate) fn preload(shim: &Path) -> OsString {
     let mut out = OsString::from(shim);
     if let Some(existing) = env::var_os("LD_PRELOAD") {
         for p in env::split_paths(&existing) {

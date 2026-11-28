@@ -377,6 +377,21 @@ check 'import json,sys; m={str(x["id"]):x for x in map(json.loads,sys.stdin) if 
 check 'import json,sys; m={str(x["id"]):x for x in map(json.loads,sys.stdin) if "id" in x}; assert "mcp-point" in m["12"]["result"]["content"][0]["text"]' "undo_checkpoints lists it"
 check 'import json,sys; m={str(x["id"]):x for x in map(json.loads,sys.stdin) if "id" in x}; assert m["13"]["result"]["isError"] is False' "undo_restore goes back"
 [[ -f $c/a.txt ]] && ok "restore brought the file back" || no "restore brought the file back"
+printf 'run\n' >"$c/run.txt"
+out=$(mcp_req \
+    '{"jsonrpc":"2.0","id":21,"method":"resources/list"}' \
+    "{\"jsonrpc\":\"2.0\",\"id\":22,\"method\":\"tools/call\",\"params\":{\"name\":\"undo_run\",\"arguments\":{\"command\":\"rm -f $c/run.txt; echo ran\"}}}")
+check 'import json,sys; m={str(x["id"]):x for x in map(json.loads,sys.stdin) if "id" in x}; assert any(r["uri"].startswith("undo://session/") for r in m["21"]["result"]["resources"])' "resources/list names the sessions"
+check 'import json,sys; m={str(x["id"]):x for x in map(json.loads,sys.stdin) if "id" in x}; r=m["22"]["result"]; assert r["structuredContent"]["changes"]==1 and "ran" in r["content"][0]["text"]' "undo_run captures the command"
+[[ ! -f $c/run.txt ]] && ok "undo_run really ran the command" || no "undo_run really ran the command"
+rid=$(printf '%s' "$out" | python3 -c 'import json,sys; m=[json.loads(l) for l in sys.stdin]; print([x for x in m if str(x["id"])=="22"][0]["result"]["structuredContent"]["id"])')
+out=$(mcp_req \
+    "{\"jsonrpc\":\"2.0\",\"id\":23,\"method\":\"resources/read\",\"params\":{\"uri\":\"undo://session/$rid\"}}" \
+    "{\"jsonrpc\":\"2.0\",\"id\":24,\"method\":\"tools/call\",\"params\":{\"name\":\"undo_revert\",\"arguments\":{\"id\":\"$rid\"}}}" \
+    '{"jsonrpc":"2.0","id":25,"method":"resources/read","params":{"uri":"undo://nothing"}}')
+check 'import json,sys; m={str(x["id"]):x for x in map(json.loads,sys.stdin) if "id" in x}; assert "run.txt" in m["23"]["result"]["contents"][0]["text"]' "resources/read returns the session"
+[[ -f $c/run.txt ]] && ok "undo_revert takes the id undo_run returned" || no "undo_revert takes the id undo_run returned"
+check 'import json,sys; m={str(x["id"]):x for x in map(json.loads,sys.stdin) if "id" in x}; assert m["25"]["error"]["code"]==-32602' "unknown resource is a JSON-RPC error"
 export UNDO_DATA_DIR=$old_store
 
 echo "== interrupted undo =="

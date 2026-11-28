@@ -280,8 +280,8 @@ undo doctor
 ## MCP server
 
 `undo mcp` speaks the Model Context Protocol over stdin/stdout, so an agent
-can inspect the store and revert its own last command. It is the CLI behind
-nine tools, not a second implementation:
+can inspect the store, run a command under capture, and revert its own last
+command. It is the CLI behind ten tools, not a second implementation:
 
 | Tool | What it does |
 | --- | --- |
@@ -293,6 +293,7 @@ nine tools, not a second implementation:
 | `undo_redo` | re-apply an undone session (`id`, `dry_run`, `force`) |
 | `undo_checkpoint` | name the state before a session (`name`, `id`) |
 | `undo_checkpoints` | list named checkpoints |
+| `undo_run` | run a command under capture (`command`, `cwd`), return its output, exit code and session id |
 | `undo_restore` | go back to a checkpoint (`name`, `dry_run`) |
 
 Register it with any MCP client:
@@ -308,11 +309,18 @@ Register it with any MCP client:
 }
 ```
 
-The server only reads and reverts: it never runs arbitrary commands, so an
-agent keeps using its own shell and calls `undo_revert` when the result was
-not what it wanted. Every tool runs against the store selected by
-`UNDO_DATA_DIR` in the server's environment, and `undo doctor` checks that
-store before the agent starts.
+`undo_run` is the one tool that executes something, and it exists for a
+reason: an agent that does not live inside the hooked shell has no other way
+to get its own changes recorded. Everything else inspects or reverts, so an
+agent can keep using its own shell and call `undo_revert` when the result
+was not what it wanted.
+
+Sessions are also exposed as resources: `resources/list` returns one
+`undo://session/<id>` per session (newest first, fifty at a time) and
+`resources/read` returns what `undo show` prints, so a client can put the
+store in a sidebar instead of calling a tool. Every tool runs against the
+store selected by `UNDO_DATA_DIR` in the server's environment, and
+`undo doctor` checks that store before the agent starts.
 
 `undo-cli` links `serde_json` for the JSON-RPC transport; `undo-core` and
 the shim still depend on `libc` alone.
@@ -382,11 +390,12 @@ cold pays for both, at 175 ms. It is always safe to delete `index`, and
 the shim, which would make the cache unnecessary for the sessions the shell
 hook creates; that is not worth the allocator-free constraint today.
 
-**7. Agent integration.** `undo run --json` and `undo mcp` are in. What is
-missing is the reverse direction: a `undo_run` tool that captures a command
-the agent asks for, and sessions exposed as MCP resources so a client can
-browse them without a tool call per session. Sandboxed agents do exactly
-the things this tool is for.
+**7. Agent integration.** In: `undo run --json`, `undo mcp`, the `undo_run`
+tool that captures a command the agent asks for, and sessions exposed as
+`undo://session/<id>` resources so a client can browse them without a tool
+call per session. What is left is streaming: `undo_run` waits for the
+command to finish and returns the whole output, where a long build would
+want progress notifications.
 
 **8. Performance.** Every intercepted call does a `getenv`, a TLS lookup, an
 `lstat` and an ignore scan. Per-directory ignore verdicts cached in the shim,

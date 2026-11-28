@@ -82,5 +82,8 @@ Everything in `crates/undo-shim` runs inside someone else's libc call:
   is an e2e test named for exactly that.
 - Blob entries are hardlinks, so garbage is an entry with `nlink() == 1`:
   `gc` sweeps those after removing sessions and `purge` wipes `blobs/`.
+- The MCP server is a thin wrapper: `undo_run` is the only tool that spawns
+  something, and it reuses `find_shim`/`preload` from `main.rs` rather than
+  reimplementing capture. A new tool should map to a CLI verb the same way.
   `fallocate` with a destructive mode is captured as `mod`, because the
   replayer has no range op.
