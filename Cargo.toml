@@ -5,6 +5,10 @@ members = ["crates/undo-core", "crates/undo-cli", "crates/undo-shim"]
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
+# Edition 2024's floor. Naming it makes an old cargo say so instead of failing
+# on a syntax it has never seen -- which is what a distribution package gives
+# you, and the reason bootstrap.sh reaches for rustup first.
+rust-version = "1.85"
 license = "MIT"
 
 [workspace.dependencies]
