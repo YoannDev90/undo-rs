@@ -7,8 +7,10 @@
 # divergence in the rewrite: mkdir used to be journaled as `create`, which
 # undoes with unlink instead of rmdir.
 #
-# Needs gcc and ../shim/undo_shim.c, so it only runs inside a checkout of the
-# Go project; it skips cleanly otherwise.
+# Needs gcc and the C shim from the original project. It looks for it in
+# $UNDO_C_SHIM, then in a sibling checkout of the Go project (where this port
+# started), and skips cleanly when it finds neither. CI passes $UNDO_C_SHIM,
+# because a skip that nobody reads is a test that never runs.
 
 set -u
 
@@ -19,13 +21,20 @@ cshim=$root/target/debug/libundo_c.so
 rustshim=${UNDO_LIB:-$root/target/debug/libundo.so}
 work=${TMPDIR:-/tmp}/undo-differential
 
+csrc=${UNDO_C_SHIM:-}
+if [ -z "$csrc" ]; then
+    for f in "$repo/shim/undo_shim.c" "$repo/undo_shim.c"; do
+        [ -f "$f" ] && csrc=$f && break
+    done
+fi
+
 command -v gcc >/dev/null 2>&1 || { echo "skip: gcc not found"; exit 0; }
-[ -f "$repo/shim/undo_shim.c" ] || { echo "skip: no C shim to compare against"; exit 0; }
+[ -n "$csrc" ] || { echo "skip: no C shim to compare against"; exit 0; }
 [ -f "$rustshim" ] || { echo "run 'cargo build' first"; exit 1; }
 
 rm -rf "$work"
 mkdir -p "$work"
-gcc -shared -fPIC -O2 -o "$cshim" "$repo/shim/undo_shim.c" -ldl || exit 1
+gcc -shared -fPIC -O2 -o "$cshim" "$csrc" -ldl || exit 1
 
 pass=0
 fail=0

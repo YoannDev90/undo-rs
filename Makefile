@@ -2,7 +2,7 @@ PREFIX ?= $(HOME)/.local
 DESTDIR ?=
 CARGO ?= cargo
 
-.PHONY: all build test e2e completions install uninstall clean
+.PHONY: all build test e2e differential completions install uninstall clean
 
 all: build
 
@@ -17,6 +17,11 @@ test:
 	$(CARGO) test
 	$(CARGO) build
 	bash tests/e2e.sh
+
+# Journal parity with the C original. Needs its shim: point UNDO_C_SHIM at a
+# checkout's shim/undo_shim.c, otherwise the script says so and skips.
+differential: build
+	UNDO_C_SHIM="$(UNDO_C_SHIM)" sh tests/differential.sh
 
 e2e: build
 	UNDO_BIN=$(CURDIR)/target/release/undo \

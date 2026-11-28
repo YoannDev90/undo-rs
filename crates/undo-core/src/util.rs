@@ -142,7 +142,9 @@ pub fn parse_rfc3339(s: &str) -> Option<SystemTime> {
 pub fn format_id_time(id: &str) -> String {
     let secs: i64 = id.get(..10).and_then(|s| s.parse().ok()).unwrap_or(0);
     unsafe {
-        let t = secs as libc::time_t;
+        // not spelled libc::time_t: that alias is deprecated on musl and the
+        // supported targets all have a 64-bit time_t
+        let t = secs as i64;
         let mut tm: libc::tm = std::mem::zeroed();
         if libc::localtime_r(&t, &mut tm).is_null() {
             return "?".into();

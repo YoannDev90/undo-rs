@@ -34,8 +34,56 @@ jobs:
           UNDO_LIB="$PWD/target/release/libundo.so" \
           bash tests/e2e.sh
 
-      - name: Differential (skips without the C shim)
+      - name: Differential
         run: sh tests/differential.sh
+
+  # The differential test is the one guard on journal parity with the C
+  # original, and it used to skip everywhere: the shim it compares against was
+  # never fetched, so a "skip" line looked like a pass. The upstream commit is
+  # pinned so a change over there cannot turn this red by surprise.
+  differential:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build
+        run: cargo build --locked
+
+      - name: Fetch the C original
+        run: |
+          git clone -q https://github.com/edaywalid/undo.git /tmp/undo-c
+          git -C /tmp/undo-c checkout -q 513536e2a4218b9f7ad22f16ceb88ab6c2e89292
+
+      - name: Differential against the C shim
+        run: |
+          sh tests/differential.sh > /tmp/diff.log 2>&1 || { cat /tmp/diff.log; exit 1; }
+          cat /tmp/diff.log
+          if grep -q '^skip' /tmp/diff.log; then
+            echo "::error::the differential test skipped; it must run here"
+            exit 1
+          fi
+
+  # musl and arm64 are claimed in the README and were never compiled anywhere.
+  # A check is not a run -- producing a cdylib for musl needs a musl toolchain,
+  # so that stays a build-time job on the target -- but it is the difference
+  # between a claim and a guess: it already caught two ioctl request types and
+  # a deprecated libc alias that only differ off glibc.
+  targets:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl, aarch64-unknown-linux-gnu
+      - uses: Swatinem/rust-cache@v2
+
+      - name: musl
+        run: cargo check --locked --all-targets --target x86_64-unknown-linux-musl
+
+      - name: arm64
+        run: cargo check --locked --all-targets --target aarch64-unknown-linux-gnu
 
   # The bash completion is covered by the end-to-end suite; zsh and fish are
   # not installed on the runner, so they get their own job rather than being

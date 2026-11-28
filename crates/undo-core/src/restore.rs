@@ -194,7 +194,8 @@ fn copy_content(src: &Path, dst: &Path) -> io::Result<()> {
         unsafe { libc::close(inf) };
         return Err(io::Error::last_os_error());
     }
-    let mut ok = unsafe { libc::ioctl(outf, FICLONE, inf) } == 0;
+    // the request is c_int on musl and c_ulong on glibc
+    let mut ok = unsafe { libc::ioctl(outf, FICLONE as _, inf) } == 0;
     if !ok {
         let mut st: libc::stat = unsafe { core::mem::zeroed() };
         ok = unsafe { libc::fstat(inf, &mut st) } == 0

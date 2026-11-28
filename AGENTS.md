@@ -9,7 +9,8 @@ workspace, three crates, no runtime dependencies beyond `libc`.
 cargo build --release      # target/release/{undo,libundo.so}
 cargo test                 # unit + journal/metadata tests
 make e2e                   # end-to-end suite against the release build
-sh tests/differential.sh   # journal parity with the C shim; skips if absent
+UNDO_C_SHIM=/path/to/undo/shim/undo_shim.c \
+  sh tests/differential.sh   # journal parity with the C shim; skips if absent
 ```
 
 `make test` runs the unit tests, a debug build, and `tests/e2e.sh`.

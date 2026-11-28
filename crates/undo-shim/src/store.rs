@@ -624,7 +624,7 @@ fn clone_file(src: &[u8; PMAX], dst: &[u8; PMAX], st: &libc::stat) -> bool {
     let Some((in_fd, out_fd)) = open_pair(src, dst) else {
         return false;
     };
-    if unsafe { libc::ioctl(out_fd, FICLONE, in_fd) } != 0 {
+    if unsafe { libc::ioctl(out_fd, FICLONE as _, in_fd) } != 0 {
         unsafe {
             libc::close(in_fd);
             libc::close(out_fd);

@@ -94,9 +94,13 @@ The shim is the hard part, and Rust changes what is cheap to do there:
 - **The journal is a type.** `Op` is an enum, so "unknown op written by a
   newer shim" is a match arm the compiler makes you handle, not a string
   comparison you can forget.
-- **Cross-compiling is one flag.** `cargo build --target
-  x86_64-unknown-linux-musl` gives a static shim for Alpine, which the C
-  original has to build in CI with a musl toolchain.
+- **The shim is portable C ABI and nothing else.** It type-checks against
+  musl and against arm64 (`cargo check --target ...`, both in CI), which is
+  what a shim injected into other people's processes has to do. Producing
+  the `.so` for Alpine still means building on musl, with
+  `-C target-feature=-crt-static`: Rust will not emit a cdylib against a
+  static musl, and a musl toolchain is not something this repo can assume
+  on a glibc host.
 - **Bytes are bytes.** Paths are `Vec<u8>` end to end, so a filename that is
   not UTF-8 is not a special case; there is a test for it.
 
@@ -309,6 +313,7 @@ not get wrong.
 cargo build --release          # target/release/{undo,libundo.so}
 cargo test                     # unit tests
 make test                      # unit tests + tests/e2e.sh against a temp store
+make differential UNDO_C_SHIM=../undo/shim/undo_shim.c   # journal parity with the C shim
 make e2e                       # the end-to-end suite against the release build
 tests/bench.sh                 # what the shim costs, per kind of change
 make completions               # bash, zsh and fish, each asked what it offers
