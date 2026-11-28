@@ -15,9 +15,11 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 export UNDO_DATA_DIR=$work/store
 export UNDO_LIB=$lib
-# a path that does not exist, so a real ~/.config/undo/undo.conf cannot
-# change what the suite is testing
+# a path that does not exist, and a config dir of our own, so a real
+# ~/.config/undo/undo.conf (or a CI runner that exports XDG_CONFIG_HOME)
+# cannot change what the suite is testing
 export UNDO_CONFIG=$work/no-such-file.conf
+export XDG_CONFIG_HOME=$work/xdg-config
 
 fails=0
 ok() { printf 'ok   %s\n' "$1"; }
@@ -979,7 +981,7 @@ mkdir -p "$home/.config/undo"
 printf 'keep = 4\ndata_dir = %s\nshim = %s\nignore = build\n' "$work/hook-store" "$lib" \
     >"$home/.config/undo/undo.conf"
 hook_out=$(cd "$work" && env -u UNDO_DATA_DIR -u UNDO_LIB -u UNDO_KEEP -u UNDO_CONFIG \
-    -u UNDO_IGNORE HOME=$home "PATH=$(dirname "$bin"):$PATH" \
+    -u UNDO_IGNORE -u XDG_CONFIG_HOME HOME=$home "PATH=$(dirname "$bin"):$PATH" \
     bash -c 'source "$1"; printf "%s|%s|%s\n" "$UNDO_DATA_DIR" "$UNDO_KEEP" "${UNDO_IGNORE-}"' _ \
     "$here/shell/undo.bash" 2>/dev/null)
 [[ $hook_out == "$work/hook-store|4|build" ]] \
@@ -1010,7 +1012,7 @@ builtin_redirect() { # $1 = capture_shell setting; prints that store's journal
         cd "$work/cap-$1" &&
             printf 'printf x > builtin.txt\nexit\n' |
             timeout -k 1 20 env -u UNDO_CONFIG -u UNDO_LIB -u UNDO_DATA_DIR -u UNDO_KEEP \
-                -u UNDO_IGNORE -u UNDO_SESSION -u LD_PRELOAD HOME=$home2 \
+                -u UNDO_IGNORE -u UNDO_SESSION -u XDG_CONFIG_HOME -u LD_PRELOAD HOME=$home2 \
                 "PATH=$(dirname "$bin"):$PATH" script -qec "bash -i" /dev/null >/dev/null 2>&1
     )
     cat "$work"/capture-"$1"/sessions/*/journal 2>/dev/null
@@ -1037,7 +1039,8 @@ run "$c" 'rm i1.txt'
 p=$work/prefix
 ihome=$work/install-home
 mkdir -p "$ihome"
-env -u UNDO_CONFIG HOME="$ihome" "$here/install.sh" --prefix "$p" --no-build --bin "$bin" --lib "$lib" >/dev/null 2>&1 \
+env -u UNDO_CONFIG HOME="$ihome" XDG_CONFIG_HOME="$ihome/.config" \
+    "$here/install.sh" --prefix "$p" --no-build --bin "$bin" --lib "$lib" >/dev/null 2>&1 \
     && ok "install.sh installs" || no "install.sh installs"
 [[ -r $ihome/.config/undo/undo.conf ]] \
     && ok "and writes the settings template" || no "and writes the settings template"
