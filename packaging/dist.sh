@@ -81,6 +81,11 @@ install -m 0644 completions/_undo "$stage/completions/_undo"
 install -m 0644 completions/undo.fish "$stage/completions/undo.fish"
 install -m 0644 README.md "$stage/README.md"
 install -m 0644 LICENSE "$stage/LICENSE"
+# the README links into docs/, so a released tree has to carry it
+mkdir -p "$stage/docs"
+for f in docs/*.md; do
+    install -m 0644 "$f" "$stage/$f"
+done
 
 tar czf "$out/$name.tar.gz" -C "$out" "$name"
 (cd "$out" && sha256sum "$name.tar.gz" >"$name.tar.gz.sha256")

@@ -39,6 +39,13 @@ published release the way a user would. A release needs no changelog file:
 - `packaging/dist.sh` — stages one release tarball from `target/<triple>/release/`.
 - `install.sh` — the source of truth for what an install contains and for the
   manifest `undo uninstall` reads; `--version <tag>` downloads a release.
+- `README.md` — a front page: what it is, install, the everyday verbs, and a
+  link per subject. Reference material lives in `docs/`, one file per subject
+  (`commands`, `configuration`, `capture`, `internals`, `design`, `install`,
+  `testing`, `performance`, `mcp`, `extending`). Moving a section there means
+  leaving a link behind and keeping the anchors working: `tests/release.sh`
+  builds a tarball from `packaging/dist.sh`, which ships `docs/` because the
+  README's links would be dead without it.
 
 ## Rules for the shim
 

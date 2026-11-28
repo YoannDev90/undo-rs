@@ -74,10 +74,9 @@ jobs:
             exit 1
           fi
 
-  # arm64 is claimed in the README and is compiled here for that reason. A
-  # run needs qemu, so unlike musl it stays a check -- but it is the
-  # difference between a claim and a guess: it already caught two ioctl
-  # request types and a deprecated libc alias that only differ off glibc.
+  # arm64 is claimed in the README, so it is compiled here -- and run, under
+  # qemu, because "links" is not "works": it already caught two ioctl request
+  # types and a deprecated libc alias that only differ off glibc.
   arm64:
     runs-on: ubuntu-latest
     steps:

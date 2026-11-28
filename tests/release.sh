@@ -60,7 +60,8 @@ tgz=$base/v$ver/undo-$ver-$target.tar.gz
     no "the tarball is named after the version and the target"
 [[ -f $tgz.sha256 ]] && ok "a checksum is written beside it" || no "a checksum is written beside it"
 listing=$(tar tzf "$tgz")
-for f in undo libundo.so install.sh shell/undo.bash completions/_undo README.md; do
+for f in undo libundo.so install.sh shell/undo.bash completions/_undo README.md \
+    docs/commands.md docs/capture.md; do
     [[ $listing == *"undo-$ver-$target/$f"* ]] && ok "it carries $f" || no "it carries $f"
 done
 [[ $listing != *"/target/"* ]] && ok "it carries no build tree" || no "it carries no build tree"
