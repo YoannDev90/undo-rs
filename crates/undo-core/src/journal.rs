@@ -22,6 +22,9 @@ pub enum Op {
     Rmlink,
     /// path, backup -> swap the backup back in
     Mod,
+    /// path, offset, len, old size, fallocate mode, backup|- -> put the range
+    /// back, or punch it again on redo
+    Range,
     /// old, new, backup|- -> rename back, restore the clobbered target
     Rename,
     /// a, b -> swap back
@@ -51,6 +54,7 @@ impl Op {
             Op::Unlink => "unlink",
             Op::Rmlink => "rmlink",
             Op::Mod => "mod",
+            Op::Range => "range",
             Op::Rename => "rename",
             Op::Exchange => "exchange",
             Op::Mkdir => "mkdir",
@@ -70,6 +74,7 @@ impl Op {
             b"unlink" => Op::Unlink,
             b"rmlink" => Op::Rmlink,
             b"mod" => Op::Mod,
+            b"range" => Op::Range,
             b"rename" => Op::Rename,
             b"exchange" => Op::Exchange,
             b"mkdir" => Op::Mkdir,
@@ -116,6 +121,7 @@ impl Entry {
             Op::Unlink => format!("deleted   {}", f(0)),
             Op::Rmlink => format!("deleted   {} (symlink -> {})", f(0), f(1)),
             Op::Mod => format!("modified  {}", f(0)),
+            Op::Range => format!("punched   {} ({} bytes at {})", f(0), f(2), f(1)),
             Op::Rename => format!("moved     {} -> {}", f(0), f(1)),
             Op::Exchange => format!("swapped   {} <-> {}", f(0), f(1)),
             Op::Mkdir => format!("created   {}/", f(0)),
@@ -228,6 +234,34 @@ mod tests {
         assert_eq!(parsed[0].field(0), b"/a/b\tc");
         assert_eq!(parsed[0].field(1), b"/d\n");
         assert_eq!(parsed[0].field(2), b"/e%f");
+    }
+
+    #[test]
+    fn range_fields_round_trip() {
+        let line = encode_line(
+            "range",
+            &[
+                b"/a/big.bin",
+                b"4096",
+                b"65536",
+                b"4194304",
+                b"3",
+                b"/s/data/1-2",
+            ],
+        );
+        let parsed = parse(&line);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].op, Op::Range);
+        assert_eq!(parsed[0].path(0), Some(Path::new("/a/big.bin")));
+        assert_eq!(parsed[0].text(1), "4096");
+        assert_eq!(parsed[0].text(2), "65536");
+        assert_eq!(parsed[0].text(3), "4194304");
+        assert_eq!(parsed[0].text(4), "3");
+        assert_eq!(parsed[0].path(5), Some(Path::new("/s/data/1-2")));
+        assert_eq!(
+            parsed[0].describe(),
+            "punched   /a/big.bin (65536 bytes at 4096)"
+        );
     }
 
     #[test]

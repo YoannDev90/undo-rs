@@ -39,7 +39,8 @@ Working, and tested against real filesystem operations:
 | `rename`, `renameat`, `renameat2` | old name, new name, clobbered target | moved back |
 | `renameat2(RENAME_EXCHANGE)` | both names | swapped back |
 | `truncate`, `truncate64`, `ftruncate`, `ftruncate64` | copy or reflink, holes kept | restored |
-| `fallocate(PUNCH_HOLE, ZERO_RANGE, COLLAPSE_RANGE, INSERT_RANGE)` | copy or reflink | restored |
+| `fallocate(PUNCH_HOLE, ZERO_RANGE)` | the cleared window, holes kept | window written back |
+| `fallocate(COLLAPSE_RANGE, INSERT_RANGE)` | copy or reflink | restored |
 | `mkdir`, `mkdirat` | path, inherited ACLs and an explicit mode | removed |
 | `symlink`, `symlinkat`, `link`, `linkat` | path recorded | removed |
 | `chmod`, `fchmod`, `fchmodat` | old mode | mode restored |
@@ -250,9 +251,7 @@ rather than refusing.
 `LD_PRELOAD` only reaches dynamically linked programs that go through libc.
 Not covered: static binaries and raw-syscall programs (Go binaries), `sudo`
 and setuid programs, writes through a descriptor opened before the session,
-and `mmap` writes. A `fallocate` punch is undone by swapping in a whole
-backup, so it copies the file (reflinked where the filesystem can) rather
-than only the punched range. And anything run outside the hooked shell is
+and `mmap` writes. And anything run outside the hooked shell is
 not captured at all (use `undo run` there). This is a safety net, not a
 backup.
 
@@ -335,7 +334,10 @@ checks the `list`/`log` index: written, left alone when warm, rebuilt when
 missing or corrupt, and bypassed for flags like `undone`. The last block
 covers ACLs on `mkdir`/`rmdir` (restored through undo and redo) and a
 `fallocate` punch hole, checking that the data comes back and the file is
-sparse again. The content store has its own block: identical files stored
+sparse again. The punch is also tested through a descriptor that exists
+before the session is armed, where nothing has copied the file: the session
+must then hold one window (64 KiB for a 4 MiB file), undo must restore the
+data, and redo must punch it out again. The content store has its own block: identical files stored
 once and shared, the content hash as the blob name, a restore that
 materialises a private copy, metadata that differs not being deduplicated,
 and `purge` emptying `blobs/`. Sparse files now go through the store: a
@@ -470,11 +472,12 @@ directory can carry as `xattr` entries around the op; changing an ACL with
 `setfacl` was already covered, and `chmod` cannot lose named entries because
 the mode it records is the mask. Backups are copied extent by extent
 (`SEEK_DATA`/`SEEK_HOLE`), so a sparse file stays sparse through an undo, and
-`fallocate` with `PUNCH_HOLE`, `ZERO_RANGE`, `COLLAPSE_RANGE` or
-`INSERT_RANGE` is captured as a `mod`. What is left is the range-level
-version: a punch in a 4 GiB file saves the whole file (reflinked where
-possible), where a hole map would save only the punched range and needs an
-op the original never wrote.
+`fallocate` with `PUNCH_HOLE` or `ZERO_RANGE` is captured as a `range` entry
+that holds the cleared window only, so a punch in a 4 GiB file saves 64 KiB
+rather than the file, and the entry re-applies the same call on redo. The
+journal op is an addition the original never wrote, and `undo` only ever
+reads journals it wrote itself. What is left are `COLLAPSE_RANGE` and
+`INSERT_RANGE`, which move data and still take the whole file.
 
 **5. Named checkpoints.** In: `undo checkpoint <name> [id] [--ttl 7d]` writes
 the session id into `checkpoints/<name>` and, with a ttl, an expiry line;

@@ -117,5 +117,9 @@ Everything in `crates/undo-shim` runs inside someone else's libc call:
 - The MCP server is a thin wrapper: `undo_run` is the only tool that spawns
   something, and it reuses `find_shim`/`preload` from `main.rs` rather than
   reimplementing capture. A new tool should map to a CLI verb the same way.
-  `fallocate` with a destructive mode is captured as `mod`, because the
-  replayer has no range op.
+  `fallocate(PUNCH_HOLE|ZERO_RANGE)` is captured as a `range` entry holding
+  only the cleared window; `COLLAPSE_RANGE`/`INSERT_RANGE` still take a
+  whole `mod`. A `range` is skipped when a full copy of the file is already
+  in the session, because that copy's swap restores the window anyway, and
+  `range` is the one op the C original never wrote (its journal reader
+  cannot read ours, and ours never has to read its `range`).

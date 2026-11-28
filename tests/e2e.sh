@@ -564,6 +564,21 @@ assert libc.fallocate(fd, 0x03, 0, 65536) == 0, ctypes.get_errno()
 os.close(fd)
 PY
 
+# A clearing fallocate through a descriptor that exists before the session is
+# armed: nothing copied the file, so the cleared window is the only thing that
+# can be saved, and it is saved as a range. CDLL(None) looks the symbol up in
+# the global scope, which is where the preloaded shim sits; asking libc.so.6
+# directly would dlsym past it.
+cat >"$work/falloc.py" <<'PY'
+import ctypes, os, sys
+path, sess, mode, off, length = sys.argv[1], sys.argv[2], *(int(a) for a in sys.argv[3:])
+libc = ctypes.CDLL(None, use_errno=True)
+fd = os.open(path, os.O_RDWR)
+libc.setenv(b"UNDO_SESSION", sess.encode(), 1)
+assert libc.fallocate(fd, mode, off, length) == 0, ctypes.get_errno()
+os.close(fd)
+PY
+
 c=$(fresh)
 mkdir "$c/d"
 acl_set "$c/d"
@@ -591,6 +606,49 @@ run "$c" "python3 $work/punch.py"
 undo "$c"
 [[ $(sha256sum "$c/f" | cut -d' ' -f1) == "$want" ]] && ok "undo restores punched data" || no "undo restores punched data"
 [[ $(stat -c %b "$c/f") == "$before" ]] && ok "undo brings the hole back" || no "undo brings the hole back"
+
+echo "== fallocate punch through a descriptor from before the session =="
+c=$(fresh)
+head -c 4194304 /dev/urandom >"$c/big.bin"
+want=$(sha256sum "$c/big.bin" | cut -d' ' -f1)
+run "$c" 'printf marker > marker.txt'
+sid=$("$bin" list --json | python3 -c 'import json,sys; print(json.load(sys.stdin)[0]["id"])')
+env -u UNDO_SESSION LD_PRELOAD=$lib \
+    python3 "$work/falloc.py" "$c/big.bin" "$UNDO_DATA_DIR/sessions/$sid" 3 4096 65536 2>/dev/null
+punched=$(sha256sum "$c/big.bin" | cut -d' ' -f1)
+[[ $punched != "$want" ]] && ok "the punch changed the file" || no "the punch changed the file"
+grep -q '^range' "$UNDO_DATA_DIR/sessions/$sid/journal" &&
+    ok "and is journalled as a range" || no "and is journalled as a range"
+stored=$(du -sb "$UNDO_DATA_DIR/sessions/$sid/data" | cut -f1)
+[[ $stored -lt 1048576 ]] &&
+    ok "only the window is kept ($stored bytes for a 4 MiB file)" ||
+    no "only the window is kept ($stored bytes for a 4 MiB file)"
+undo "$c"
+[[ $(sha256sum "$c/big.bin" | cut -d' ' -f1) == "$want" ]] &&
+    ok "undo restores the punched window" || no "undo restores the punched window"
+redo "$c"
+[[ $(sha256sum "$c/big.bin" | cut -d' ' -f1) == "$punched" ]] &&
+    ok "redo punches the window again" || no "redo punches the window again"
+
+# A zero range that reaches past the end of the file grows it, so undo has to
+# drop the tail as well as put the bytes back.
+c=$(fresh)
+printf 'first line\n' >"$c/small.txt"
+want=$(sha256sum "$c/small.txt" | cut -d' ' -f1)
+run "$c" 'printf marker > marker.txt'
+sid=$("$bin" list --json | python3 -c 'import json,sys; print(json.load(sys.stdin)[0]["id"])')
+env -u UNDO_SESSION LD_PRELOAD=$lib \
+    python3 "$work/falloc.py" "$c/small.txt" "$UNDO_DATA_DIR/sessions/$sid" 16 0 65536 2>/dev/null
+[[ $(stat -c %s "$c/small.txt") -eq 65536 ]] &&
+    ok "a zero range grows the file" || no "a zero range grows the file"
+undo "$c"
+[[ $(stat -c %s "$c/small.txt") -eq 11 &&
+    $(sha256sum "$c/small.txt" | cut -d' ' -f1) == "$want" ]] &&
+    ok "undo drops the tail a zero range added" ||
+    no "undo drops the tail a zero range added"
+redo "$c"
+[[ $(stat -c %s "$c/small.txt") -eq 65536 ]] &&
+    ok "redo zeroes it again" || no "redo zeroes it again"
 
 c=$(fresh)
 sparse_make "$c/g"

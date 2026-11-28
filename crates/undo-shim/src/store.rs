@@ -718,6 +718,36 @@ pub fn save_file(abs: &[u8; PMAX], need_copy: bool, bak: &mut [u8; PMAX]) -> boo
     false
 }
 
+/// Saves `[off, off+len)` of a file. A `fallocate` punch or zero range only
+/// clears that window, so the window is what goes into the session; the file
+/// itself is not copied.
+pub fn save_range(abs: &[u8; PMAX], off: u64, len: u64, bak: &mut [u8; PMAX]) -> bool {
+    let Some(dir) = sys::session_dir() else {
+        return false;
+    };
+    if len > max_bytes() {
+        set_errno(libc::EFBIG);
+        return false;
+    }
+    if !budget_ok(dir, len) {
+        set_errno(libc::ENOSPC);
+        return false;
+    }
+    for _ in 0..1000 {
+        if !backup_name(dir, bak) {
+            return false;
+        }
+        if crate::blob::copy_range(abs, off, len, bak).is_some() {
+            budget_add(dir, len);
+            return true;
+        }
+        if errno() != libc::EEXIST {
+            break;
+        }
+    }
+    false
+}
+
 // -------------------------------------------------------------- ignore
 
 const DEFAULT_IGNORES: [&[u8]; 4] = [

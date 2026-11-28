@@ -118,6 +118,115 @@ fn root_of(out: &mut [u8; PMAX]) -> Option<usize> {
     crate::sys::copy_into(out, &s[..sessions])
 }
 
+/// Copies `[off, off+len)` of `src` into the new file `dst`, leaving the
+/// holes of that range as holes. A `fallocate` clears part of a file, so the
+/// range is all that needs keeping, and a hole in it has to come back a hole
+/// rather than as written zeros. `dst` is the NUL-terminated path.
+pub fn copy_range(src: &[u8; PMAX], off: u64, len: u64, dst: &[u8; PMAX]) -> Option<()> {
+    let real_open = crate::real_sym!(
+        b"open\0",
+        unsafe extern "C" fn(*const c_char, c_int, ...) -> c_int
+    )?;
+    let in_fd = unsafe {
+        real_open(
+            src.as_ptr() as *const c_char,
+            libc::O_RDONLY | libc::O_CLOEXEC,
+            0 as libc::c_uint,
+        )
+    };
+    if in_fd < 0 {
+        return None;
+    }
+    let out_fd = unsafe {
+        real_open(
+            dst.as_ptr() as *const c_char,
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC,
+            0o600 as libc::c_uint,
+        )
+    };
+    if out_fd < 0 {
+        unsafe { libc::close(in_fd) };
+        return None;
+    }
+    let mut buf = [0u8; 1 << 15];
+    let ok = unsafe { libc::ftruncate(out_fd, len as libc::off_t) } == 0
+        && copy_spans(in_fd, out_fd, off, len, &mut buf);
+    unsafe {
+        libc::close(in_fd);
+        libc::close(out_fd);
+    }
+    ok.then_some(())
+}
+
+fn copy_spans(in_fd: c_int, out_fd: c_int, off: u64, len: u64, buf: &mut [u8]) -> bool {
+    let end = (off + len) as libc::off_t;
+    let mut pos = off as libc::off_t;
+    while pos < end {
+        let data = unsafe { libc::lseek(in_fd, pos, libc::SEEK_DATA) };
+        if data < 0 {
+            // ENXIO: the rest of the range is a hole. Anything else means this
+            // filesystem cannot report extents, so copy the range verbatim.
+            if errno() == libc::ENXIO {
+                return true;
+            }
+            return span(in_fd, out_fd, off, 0, len, buf);
+        }
+        if data >= end {
+            return true;
+        }
+        let hole = unsafe { libc::lseek(in_fd, data, libc::SEEK_HOLE) };
+        if hole < 0 {
+            return false;
+        }
+        let stop = hole.min(end);
+        let data = data as u64;
+        if !span(in_fd, out_fd, data, data - off, stop as u64 - data, buf) {
+            return false;
+        }
+        pos = stop;
+    }
+    true
+}
+
+/// Copies `len` bytes at `from` to `to`, a chunk at a time.
+fn span(in_fd: c_int, out_fd: c_int, from: u64, to: u64, len: u64, buf: &mut [u8]) -> bool {
+    let mut done = 0u64;
+    while done < len {
+        let want = ((len - done) as usize).min(buf.len());
+        let n = unsafe {
+            libc::pread(
+                in_fd,
+                buf.as_mut_ptr() as *mut c_void,
+                want,
+                (from + done) as libc::off_t,
+            )
+        };
+        if n < 0 {
+            return false;
+        }
+        if n == 0 {
+            return true;
+        }
+        let mut wrote = 0usize;
+        while wrote < n as usize {
+            let w = unsafe {
+                libc::pwrite(
+                    out_fd,
+                    buf[wrote..].as_ptr() as *const c_void,
+                    n as usize - wrote,
+                    (to + done + wrote as u64) as libc::off_t,
+                )
+            };
+            if w <= 0 {
+                return false;
+            }
+            wrote += w as usize;
+        }
+        done += n as u64;
+    }
+    true
+}
+
 fn tmp_name(dir: &[u8], out: &mut [u8; PMAX]) -> Option<usize> {
     let mut name = [0u8; 40];
     let pid = unsafe { libc::getpid() } as u64;

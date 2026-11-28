@@ -11,6 +11,7 @@ use std::fs;
 use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::io::{AsRawFd, RawFd};
 use std::path::{Path, PathBuf};
 
 use crate::journal::Op;
@@ -300,6 +301,144 @@ fn slot(s: &Session, i: usize) -> PathBuf {
     s.dir.join("data").join(format!("undo-{i}"))
 }
 
+// ------------------------------------------------------- fallocate ranges
+
+fn fallocate(fd: RawFd, mode: i32, off: u64, len: u64) -> io::Result<()> {
+    let rc = unsafe { libc::fallocate(fd, mode, off as libc::off_t, len as libc::off_t) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+/// Puts back the bytes a punch or a zero range cleared. The backup holds only
+/// the cleared range, with the holes it had, so the target gets its holes
+/// back as holes rather than as written zeros.
+fn splice_back(
+    target: &Path,
+    off: u64,
+    len: u64,
+    old: u64,
+    backup: Option<&Path>,
+) -> io::Result<()> {
+    let file = fs::OpenOptions::new().write(true).open(target)?;
+    let fd = file.as_raw_fd();
+    // a zero range may have grown the file; the tail it added is not ours
+    if file.metadata()?.len() > old {
+        file.set_len(old)?;
+    }
+    let end = (off + len).min(old);
+    if end <= off {
+        return Ok(());
+    }
+    // Clear the range first: what is there now is the hole the command left,
+    // and the backup only knows the bytes that were allocated. If the
+    // filesystem cannot punch, the zeros stay zeros, which is still what the
+    // range held.
+    let _ = fallocate(
+        fd,
+        libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE,
+        off,
+        end - off,
+    );
+    match backup {
+        Some(bak) => copy_at(bak, fd, off, end - off),
+        None => Ok(()),
+    }
+}
+
+/// Re-applies the clearing for a redo. A later full copy of the same file, if
+/// the session has one, wins by swapping in the whole content afterwards, so
+/// replaying the recorded call is what puts the state back.
+fn replay_range(target: &Path, off: u64, len: u64, mode: u64) -> io::Result<()> {
+    let file = fs::OpenOptions::new().write(true).open(target)?;
+    fallocate(file.as_raw_fd(), mode as i32, off, len)
+}
+
+/// Copies a file into an open descriptor at an offset, skipping the holes in
+/// the source so they stay holes in the target.
+fn copy_at(src: &Path, dst: RawFd, at: u64, len: u64) -> io::Result<()> {
+    let file = fs::File::open(src)?;
+    let in_fd = file.as_raw_fd();
+    let mut buf = vec![0u8; 1 << 16];
+    let mut pos = 0u64;
+    while pos < len {
+        let data = unsafe { libc::lseek(in_fd, pos as libc::off_t, libc::SEEK_DATA) };
+        if data < 0 {
+            if io::Error::last_os_error().raw_os_error() == Some(libc::ENXIO) {
+                return Ok(());
+            }
+            // no extent map here: write the range out as it stands
+            return copy_span(in_fd, dst, 0, at, len, &mut buf);
+        }
+        if data as u64 >= len {
+            return Ok(());
+        }
+        let hole = unsafe { libc::lseek(in_fd, data, libc::SEEK_HOLE) };
+        if hole < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let stop = (hole as u64).min(len);
+        copy_span(
+            in_fd,
+            dst,
+            data as u64,
+            at + data as u64,
+            stop - data as u64,
+            &mut buf,
+        )?;
+        pos = stop;
+    }
+    Ok(())
+}
+
+/// Copies `len` bytes at `from` to `to`, a chunk at a time.
+fn copy_span(
+    in_fd: RawFd,
+    out_fd: RawFd,
+    from: u64,
+    to: u64,
+    len: u64,
+    buf: &mut [u8],
+) -> io::Result<()> {
+    let mut done = 0u64;
+    while done < len {
+        let want = ((len - done) as usize).min(buf.len());
+        let n = unsafe {
+            libc::pread(
+                in_fd,
+                buf.as_mut_ptr() as *mut c_void,
+                want,
+                (from + done) as libc::off_t,
+            )
+        };
+        if n < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if n == 0 {
+            return Ok(());
+        }
+        let mut wrote = 0usize;
+        while wrote < n as usize {
+            let w = unsafe {
+                libc::pwrite(
+                    out_fd,
+                    buf[wrote..].as_ptr() as *const c_void,
+                    n as usize - wrote,
+                    (to + done + wrote as u64) as libc::off_t,
+                )
+            };
+            if w <= 0 {
+                return Err(io::Error::last_os_error());
+            }
+            wrote += w as usize;
+        }
+        done += n as u64;
+    }
+    Ok(())
+}
+
 fn parse_mode(bytes: &[u8]) -> Option<u32> {
     u32::from_str_radix(std::str::from_utf8(bytes).ok()?.trim(), 8).ok()
 }
@@ -516,6 +655,35 @@ fn apply_one(
             }
             unshare(p(1))?;
             swap_any(p(0), p(1))?;
+        }
+
+        // A punch or a zero range only clears bytes, so the journal carries
+        // the cleared range rather than a copy of the file.
+        Op::Range => {
+            let field = |n: usize| {
+                std::str::from_utf8(e.field(n))
+                    .ok()
+                    .and_then(|t| t.trim().parse::<u64>().ok())
+            };
+            let (Some(off), Some(len), Some(old), Some(mode)) =
+                (field(1), field(2), field(3), field(4))
+            else {
+                skip!("unreadable range entry");
+            };
+            let has_bak = !e.field(5).is_empty() && e.field(5) != b"-";
+            if undo {
+                if !exists(p(0)) {
+                    skip!("file is gone");
+                }
+                act!();
+                splice_back(p(0), off, len, old, has_bak.then(|| p(5)))?;
+            } else {
+                if !exists(p(0)) {
+                    skip!("file is gone");
+                }
+                act!();
+                replay_range(p(0), off, len, mode)?;
+            }
         }
 
         Op::Rename => {

@@ -22,7 +22,7 @@ mod sys;
 use core::ffi::{c_char, c_int, c_void};
 use libc::{mode_t, off_t};
 
-use store::{XKind, ignored, jwrite, mod_seen, save_file, save_xattr};
+use store::{XKind, ignored, jwrite, mod_seen, save_file, save_range, save_xattr};
 use sys::{AT_FDCWD, PMAX, Reentry, abs_path, armed, cbytes, errno, fd_path, fmt_octal};
 
 type OpenAtFn = unsafe extern "C" fn(c_int, *const c_char, c_int, ...) -> c_int;
@@ -784,14 +784,22 @@ pub unsafe extern "C" fn ftruncate64(fd: c_int, length: i64) -> c_int {
 // ---------------------------------------------------------- fallocate
 
 /// `fallocate` deletes data with `PUNCH_HOLE` and `ZERO_RANGE`, and moves it
-/// with `COLLAPSE_RANGE` and `INSERT_RANGE`; all four need the same backup a
-/// write open gets. Plain allocation changes no content and is left alone.
+/// with `COLLAPSE_RANGE` and `INSERT_RANGE`; all four need a backup. Plain
+/// allocation changes no content and is left alone.
 fn fallocate_destructive(mode: c_int) -> bool {
     mode & (libc::FALLOC_FL_PUNCH_HOLE
         | libc::FALLOC_FL_ZERO_RANGE
         | libc::FALLOC_FL_COLLAPSE_RANGE
         | libc::FALLOC_FL_INSERT_RANGE)
         != 0
+}
+
+/// The two modes that only ever clear a window keep their sparseness by
+/// clearing it: those are journalled as a range, not as a copy of the file.
+/// Collapsing and inserting move data around, so they take the file copy.
+fn fallocate_clears_window(mode: c_int) -> bool {
+    mode & (libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_ZERO_RANGE) != 0
+        && mode & (libc::FALLOC_FL_COLLAPSE_RANGE | libc::FALLOC_FL_INSERT_RANGE) == 0
 }
 
 #[unsafe(no_mangle)]
@@ -807,19 +815,77 @@ pub unsafe extern "C" fn fallocate(fd: c_int, mode: c_int, offset: off_t, len: o
         Some(g) => g,
         None => return real(fd, mode, offset, len),
     };
+    let Some(dir) = sys::session_dir() else {
+        return real(fd, mode, offset, len);
+    };
     let mut abs = [0u8; PMAX];
     let mut bak = [0u8; PMAX];
     let mut have = false;
-    if let Some(dir) = sys::session_dir() {
-        if fd_path(fd, &mut abs).is_some() {
-            have = backup_for_mod(&abs, &mut bak, dir);
+    let clearing = fallocate_clears_window(mode);
+    // start, len, old size: what the journal needs to put the window back
+    let mut window = None;
+    if fd_path(fd, &mut abs).is_none() {
+        return real(fd, mode, offset, len);
+    }
+    if clearing {
+        if let Some(st) = lstat(&abs) {
+            // A full copy of this file already in the session covers the
+            // window too, and its swap restores it on undo and redo alike, so
+            // the window is not saved a second time.
+            if !ignored(cbytes(&abs)) && !mod_seen(cbytes(&abs), dir) {
+                let start = offset.max(0) as u64;
+                let want = len.max(0) as u64;
+                let old = st.st_size.max(0) as u64;
+                let end = (start + want).min(old);
+                if start < end {
+                    have = save_range(&abs, start, end - start, &mut bak);
+                }
+                window = Some((start, want, old));
+            }
         }
+    } else {
+        have = backup_for_mod(&abs, &mut bak, dir);
     }
     let rc = real(fd, mode, offset, len);
-    if rc == 0 && have {
-        jwrite(b"mod", &[cbytes(&abs), cbytes(&bak)]);
-    } else if have {
-        libc::unlink(bak.as_ptr() as *const c_char);
+    if rc != 0 {
+        if have {
+            libc::unlink(bak.as_ptr() as *const c_char);
+        }
+        return rc;
+    }
+    match window {
+        // The window held data and it could not be saved: say so rather than
+        // journal a range whose backup is missing, which would make undo
+        // punch out bytes it never kept.
+        Some((start, want, old)) if !have && start < (start + want).min(old) => {
+            jwrite(b"lost", &[cbytes(&abs), b"fallocate"]);
+        }
+        Some((start, want, old)) => {
+            let mut n_off = [0u8; 24];
+            let mut n_len = [0u8; 24];
+            let mut n_old = [0u8; 24];
+            let mut n_mode = [0u8; 24];
+            let lo = sys::fmt_u64(start, &mut n_off);
+            let ll = sys::fmt_u64(want, &mut n_len);
+            let lb = sys::fmt_u64(old, &mut n_old);
+            let lm = sys::fmt_u64(mode as u32 as u64, &mut n_mode);
+            jwrite(
+                b"range",
+                &[
+                    cbytes(&abs),
+                    &n_off[..lo],
+                    &n_len[..ll],
+                    &n_old[..lb],
+                    &n_mode[..lm],
+                    if have { cbytes(&bak) } else { &b"-"[..] },
+                ],
+            );
+        }
+        None => {
+            if have {
+                jwrite(b"mod", &[cbytes(&abs), cbytes(&bak)]);
+            }
+        }
     }
     rc
 }
