@@ -698,6 +698,72 @@ for mode in 8 32; do
         no "redo moves the tail again for $when"
 done
 
+echo "== writes through descriptors from before the session =="
+
+# Every descriptor is opened before UNDO_SESSION is set, so the shim sees only
+# the writes: that is the case the write hooks exist for, and the fd numbers
+# are reused after close on purpose.
+cat >"$work/writefd.py" <<'PY'
+import ctypes, os, sys
+libc = ctypes.CDLL(None, use_errno=True)
+cwd, sess = sys.argv[1], sys.argv[2]
+os.chdir(cwd)
+fa = os.open("a.txt", os.O_WRONLY | os.O_APPEND)
+fb = os.open("b.txt", os.O_WRONLY | os.O_APPEND)
+src = os.open("src.bin", os.O_RDONLY)
+fc = os.open("c.txt", os.O_WRONLY)
+fd = os.open("d.txt", os.O_WRONLY)
+libc.setenv(b"UNDO_SESSION", sess.encode(), 1)
+for i in range(3):
+    os.write(fa, b"line%d\n" % i)
+os.writev(fa, [b"vec1\n", b"vec2\n"])
+os.pwrite(fa, b"P\n", 0)
+os.close(fa)
+os.write(fb, b"bee\n")
+os.close(fb)
+libc.sendfile(fc, src, None, 4)
+os.close(fc)
+off_in = ctypes.c_int64(0)
+off_out = ctypes.c_int64(0)
+libc.copy_file_range(src, ctypes.byref(off_in), fd, ctypes.byref(off_out), 2, 0)
+os.close(fd)
+os.close(src)
+PY
+
+c=$(fresh)
+printf 'a\n' >"$c/a.txt"
+printf 'b\n' >"$c/b.txt"
+printf 'srcdat\n' >"$c/src.bin"
+: >"$c/c.txt"
+: >"$c/d.txt"
+run "$c" 'printf marker > marker.txt'
+sid=$("$bin" list --json | python3 -c 'import json,sys; print(json.load(sys.stdin)[0]["id"])')
+j="$UNDO_DATA_DIR/sessions/$sid/journal"
+env -u UNDO_SESSION LD_PRELOAD=$lib \
+    python3 "$work/writefd.py" "$c" "$UNDO_DATA_DIR/sessions/$sid" 2>/dev/null
+[[ $(grep -c "^mod\b.*a\.txt" "$j") -eq 1 ]] &&
+    ok "the writes to one descriptor are one entry" ||
+    no "the writes to one descriptor are one entry"
+for f in b.txt c.txt d.txt; do
+    [[ $(grep -c "^mod\b.*$f" "$j") -eq 1 ]] &&
+        ok "the writes to $f are caught after close reused the number" ||
+        no "the writes to $f are caught after close reused the number"
+done
+grep -q 'src.bin' "$j" && no "the source of a copy is left alone" ||
+    ok "the source of a copy is left alone"
+grep -q '^mod\b.*marker.txt' "$j" &&
+    no "a file the session created is not kept a second time" ||
+    ok "a file the session created is not kept a second time"
+undo "$c"
+[[ $(cat "$c/a.txt") == a && $(cat "$c/b.txt") == b &&
+    ! -s "$c/c.txt" && ! -s "$c/d.txt" ]] &&
+    ok "undo drops what the writes added" || no "undo drops what the writes added"
+redo "$c"
+[[ $(tr '\n' ' ' <"$c/a.txt") == "a line0 line1 line2 vec1 vec2 P " &&
+    $(tr '\n' ' ' <"$c/b.txt") == "b bee " &&
+    $(cat "$c/c.txt") == srcd && $(cat "$c/d.txt") == sr ]] &&
+    ok "redo puts the writes back" || no "redo puts the writes back"
+
 c=$(fresh)
 sparse_make "$c/g"
 want=$(sha256sum "$c/g" | cut -d' ' -f1)

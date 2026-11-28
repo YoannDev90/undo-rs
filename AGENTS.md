@@ -127,6 +127,17 @@ Everything in `crates/undo-shim` runs inside someone else's libc call:
   in the session, because that copy's swap restores the window anyway, and
   `range` and `node` are the ops the C original never wrote (its journal
   reader cannot read ours, and ours never has to read theirs).
+- The write hooks (`write`, `writev`, `pwrite*`, `sendfile`,
+  `copy_file_range`, `splice`, `tee`) exist for descriptors the session did
+  not open: they copy the file just before the first byte, journal `mod`
+  after the call returned, and remember the descriptor so the next write to
+  it costs a cache probe. Two consequences worth keeping: the hooks must not
+  ask `armed()` once the reentry guard is held -- it answers no, because
+  "armed" means "this thread is not inside the shim" -- and the cache has to
+  forget a descriptor on `close`, `close_range`, `dup2` and `dup3`, or a
+  reused number silently skips the next file. `mark_created`/`created_seen`
+  keep the hooks from copying a file the session itself created, which its
+  own `create` entry already removes on undo.
 - `mkfifo`/`mknod`/`bind` are hooked directly because glibc's `mkfifo` calls
   an internal alias of `mknod`, not the exported one: interposing `mknod`
   alone catches neither `mkfifo` nor `os.mkfifo`. A `node` entry is written

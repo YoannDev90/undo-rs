@@ -866,6 +866,12 @@ static DH1: [AtomicU64; DEDUP_CAP] = [const { AtomicU64::new(0) }; DEDUP_CAP];
 static DH2: [AtomicU64; DEDUP_CAP] = [const { AtomicU64::new(0) }; DEDUP_CAP];
 static DEDUP_COUNT: AtomicUsize = AtomicUsize::new(0);
 
+// Paths this session created: they are removed on undo, so a later write to
+// one needs nothing kept, and the write hooks must not copy it.
+static CH1: [AtomicU64; DEDUP_CAP] = [const { AtomicU64::new(0) }; DEDUP_CAP];
+static CH2: [AtomicU64; DEDUP_CAP] = [const { AtomicU64::new(0) }; DEDUP_CAP];
+static CREATED_COUNT: AtomicUsize = AtomicUsize::new(0);
+
 /// Two hashes of different shape, salted with the session directory. The
 /// salt means an entry left over from an earlier command can never match:
 /// a collision here would not cost an extra backup, it would drop one.
@@ -890,6 +896,50 @@ fn path_hash(abs: &[u8], dir: &[u8]) -> (u64, u64) {
 /// rewriting the same file a thousand times saves it once. Best effort: when
 /// the table fills we stop deduping, which costs extra backups, never a
 /// missed one.
+/// Records that this session created `abs`.
+pub fn mark_created(abs: &[u8], dir: &[u8]) {
+    if CREATED_COUNT.load(Ordering::Relaxed) * 4 >= DEDUP_CAP * 3 {
+        return;
+    }
+    let (h1, h2) = path_hash(abs, dir);
+    let mut i = (h1 as usize) & (DEDUP_CAP - 1);
+    for _ in 0..DEDUP_CAP {
+        let cur = CH1[i].load(Ordering::Relaxed);
+        if cur == 0 {
+            if CH1[i]
+                .compare_exchange(0, h1, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+            {
+                CH2[i].store(h2, Ordering::Relaxed);
+                CREATED_COUNT.fetch_add(1, Ordering::Relaxed);
+            }
+            return;
+        }
+        if cur == h1 && CH2[i].load(Ordering::Relaxed) == h2 {
+            return;
+        }
+        i = (i + 1) & (DEDUP_CAP - 1);
+    }
+}
+
+/// Whether this session created `abs`. Reads only: the write hooks ask it
+/// about files they are about to touch, and most of those they did not create.
+pub fn created_seen(abs: &[u8], dir: &[u8]) -> bool {
+    let (h1, h2) = path_hash(abs, dir);
+    let mut i = (h1 as usize) & (DEDUP_CAP - 1);
+    for _ in 0..DEDUP_CAP {
+        let cur = CH1[i].load(Ordering::Relaxed);
+        if cur == 0 {
+            return false;
+        }
+        if cur == h1 && CH2[i].load(Ordering::Relaxed) == h2 {
+            return true;
+        }
+        i = (i + 1) & (DEDUP_CAP - 1);
+    }
+    false
+}
+
 pub fn mod_seen(abs: &[u8], dir: &[u8]) -> bool {
     if DEDUP_COUNT.load(Ordering::Relaxed) * 4 >= DEDUP_CAP * 3 {
         return false;

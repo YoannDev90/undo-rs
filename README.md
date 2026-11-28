@@ -41,6 +41,8 @@ Working, and tested against real filesystem operations:
 | `truncate`, `truncate64`, `ftruncate`, `ftruncate64` | copy or reflink, holes kept | restored |
 | `fallocate(PUNCH_HOLE, ZERO_RANGE)` | the cleared window, holes kept | window written back |
 | `fallocate(COLLAPSE_RANGE, INSERT_RANGE)` | the tail from the offset | restored |
+| `write`, `writev`, `pwrite`, `pwrite64`, `pwritev`, `pwritev2` | copy or reflink, once per descriptor | restored |
+| `sendfile`, `copy_file_range`, `splice`, `tee` | copy or reflink of the file written into | restored |
 | `mkdir`, `mkdirat` | path, inherited ACLs and an explicit mode | removed |
 | `symlink`, `symlinkat`, `link`, `linkat` | path recorded | removed |
 | `mkfifo`, `mkfifoat`, `mknod`, `mknodat`, `bind` on a unix socket | path, file type, mode, rdev | removed, or made again |
@@ -263,11 +265,15 @@ rather than refusing.
 
 `LD_PRELOAD` only reaches dynamically linked programs that go through libc.
 Not covered: static binaries and raw-syscall programs (Go binaries), `sudo`
-and setuid programs, and writes that go through a descriptor opened before
-the session -- a file is captured when it is opened, so a write, a `pwrite`
-or an `mmap` made later through a descriptor the session never saw has
-nothing behind it. And anything run outside the hooked shell is not captured
-at all (use `undo run` there). This is a safety net, not a backup.
+and setuid programs, and writes made through an `mmap` of a file the session
+never opened -- a mapping is made with `mmap` and then written without a
+syscall, so there is nothing to intercept between the map and the page that
+changes. A `write`, a `pwrite`, `writev`, `sendfile`, `copy_file_range` or a
+`splice` through a descriptor opened before the session is captured: the
+file is copied just before the first byte lands, and the descriptor is
+resolved once rather than on every call. Anything run outside the hooked
+shell is not captured at all (use `undo run` there). This is a safety net,
+not a backup.
 
 Same platform support as the original: Linux, glibc or musl, amd64 and arm64.
 macOS is out because SIP strips injection into system binaries.
@@ -279,12 +285,14 @@ way the hook arms it. On this container's overlayfs, 400 iterations each:
 
 | mode      | plain   | armed   | delta    | journal lines |
 |-----------|---------|---------|----------|---------------|
-| create    | 59.1 µs | 57.7 µs | -1.4 µs  | 400           |
-| overwrite | 17.6 µs | 205.4 µs| +187.8 µs| 400           |
-| unlink    | 18.3 µs | 63.7 µs | +45.4 µs | 400           |
+| create    | 46.4 µs | 54.2 µs | +7.8 µs  | 400           |
+| overwrite | 20.7 µs | 206.8 µs| +186.1 µs| 400           |
+| unlink    | 18.4 µs | 63.3 µs | +44.9 µs | 400           |
 
-Intercepting a call is free, and creating a file costs one appended journal
-line that vanishes in the noise. What costs is the backup, and it costs
+Intercepting a call costs a handful of instructions -- the write hooks ask a
+per-thread cache whether the descriptor is already known, and `open` puts it
+there -- so creating a file costs little more than the one appended journal
+line. What costs is the backup, and it costs
 exactly what a backup costs: an overwrite copies the old content into the
 store (open twice, read, write, hash, `fchmod`/`futimens`/`fchown`, xattrs,
 rename, link) and a removal is a hardlink. Around twenty syscalls either
@@ -355,7 +363,12 @@ must then hold one window (64 KiB for a 4 MiB file), undo must restore the
 data, and redo must punch it out again. A collapse and an insert go through
 the same descriptor: the session holds the tail from the offset (12 KiB for a
 16 KiB file), undo puts the tail back with the size the file had, and redo
-moves it again. The content store has its own block: identical files stored
+moves it again. The last of those blocks writes through five descriptors
+opened before `UNDO_SESSION` is set -- three `write`s, a `writev`, a
+`pwrite`, a `sendfile` and a `copy_file_range` -- and checks that the four
+files come back with one entry each, that the descriptor number being reused
+after `close` does not lose the second file, that the source of a copy is
+left alone, and that a file the session created is not copied twice. The content store has its own block: identical files stored
 once and shared, the content hash as the blob name, a restore that
 materialises a private copy, metadata that differs not being deduplicated,
 and `purge` emptying `blobs/`. Sparse files now go through the store: a

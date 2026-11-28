@@ -20,10 +20,12 @@ mod store;
 mod sys;
 
 use core::ffi::{c_char, c_int, c_void};
-use libc::{dev_t, mode_t, off_t};
+use libc::{c_uint, dev_t, mode_t, off_t, size_t, ssize_t};
 
-use store::{XKind, ignored, jwrite, mod_seen, save_file, save_range, save_xattr};
-use sys::{AT_FDCWD, PMAX, Reentry, abs_path, armed, cbytes, errno, fd_path, fmt_octal};
+use store::{
+    XKind, created_seen, ignored, jwrite, mark_created, mod_seen, save_file, save_range, save_xattr,
+};
+use sys::{AT_FDCWD, PMAX, Reentry, abs_path, armed, cbytes, errno, fd_path, fmt_octal, tls};
 
 type OpenAtFn = unsafe extern "C" fn(c_int, *const c_char, c_int, ...) -> c_int;
 
@@ -1069,6 +1071,304 @@ pub unsafe extern "C" fn fallocate64(fd: c_int, mode: c_int, offset: i64, len: i
     fallocate(fd, mode, offset as off_t, len as off_t)
 }
 
+// ------------------------------------------------------------- writes
+
+/// A write through a descriptor this session did not open. The content has to
+/// be kept before the first byte lands, and the entry written only after a
+/// write that worked, because a failed write changed nothing. The descriptor
+/// is resolved once, not per write: what it points at cannot change without
+/// `close` or `dup2`, which forget it.
+fn write_before(fd: c_int) -> bool {
+    // called holding the reentry guard, so `armed()` -- which asks whether the
+    // thread is inside the shim -- would answer no
+    tls(|t| {
+        if t.is_clean(fd) {
+            return false;
+        }
+        t.mark_clean(fd);
+        let Some(dir) = sys::session_dir() else {
+            return false;
+        };
+        let abs = &mut t.wabs;
+        let bak = &mut t.wbak;
+        if fd_path(fd, abs).is_none() {
+            return false;
+        }
+        let Some(st) = lstat(abs) else {
+            return false;
+        };
+        if !is_reg(&st) || ignored(cbytes(abs)) {
+            return false;
+        }
+        // a file this session created is removed on undo, and a file whose
+        // content is already kept needs nothing more
+        if created_seen(cbytes(abs), dir) || mod_seen(cbytes(abs), dir) {
+            return false;
+        }
+        if save_file(abs, true, bak) {
+            return true;
+        }
+        jwrite(b"lost", &[cbytes(abs), b"write"]);
+        false
+    })
+}
+
+fn write_after(pending: bool, ok: bool) {
+    if !pending {
+        return;
+    }
+    tls(|t| {
+        if ok {
+            jwrite(b"mod", &[cbytes(&t.wabs), cbytes(&t.wbak)]);
+        } else {
+            unsafe { libc::unlink(t.wbak.as_ptr() as *const c_char) };
+        }
+    });
+}
+
+type WriteFn = unsafe extern "C" fn(c_int, *const c_void, size_t) -> ssize_t;
+type WritevFn = unsafe extern "C" fn(c_int, *const libc::iovec, c_int) -> ssize_t;
+type PwriteFn = unsafe extern "C" fn(c_int, *const c_void, size_t, off_t) -> ssize_t;
+type PwritevFn = unsafe extern "C" fn(c_int, *const libc::iovec, c_int, off_t) -> ssize_t;
+type Pwritev2Fn = unsafe extern "C" fn(c_int, *const libc::iovec, c_int, off_t, c_int) -> ssize_t;
+type SendfileFn = unsafe extern "C" fn(c_int, c_int, *mut off_t, size_t) -> ssize_t;
+type CopyRangeFn =
+    unsafe extern "C" fn(c_int, *mut i64, c_int, *mut i64, size_t, c_uint) -> ssize_t;
+type SpliceFn = unsafe extern "C" fn(c_int, *mut i64, c_int, *mut i64, size_t, c_uint) -> ssize_t;
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn write(fd: c_int, buf: *const c_void, n: size_t) -> ssize_t {
+    let real = real!(b"write\0", WriteFn);
+    if !armed() {
+        return real(fd, buf, n);
+    }
+    let _g = match Reentry::acquire() {
+        Some(g) => g,
+        None => return real(fd, buf, n),
+    };
+    let pending = write_before(fd);
+    let rc = real(fd, buf, n);
+    write_after(pending, rc >= 0);
+    rc
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn writev(fd: c_int, iov: *const libc::iovec, n: c_int) -> ssize_t {
+    let real = real!(b"writev\0", WritevFn);
+    if !armed() {
+        return real(fd, iov, n);
+    }
+    let _g = match Reentry::acquire() {
+        Some(g) => g,
+        None => return real(fd, iov, n),
+    };
+    let pending = write_before(fd);
+    let rc = real(fd, iov, n);
+    write_after(pending, rc >= 0);
+    rc
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pwrite64(fd: c_int, buf: *const c_void, n: size_t, off: off_t) -> ssize_t {
+    let real = real!(b"pwrite64\0", PwriteFn);
+    if !armed() {
+        return real(fd, buf, n, off);
+    }
+    let _g = match Reentry::acquire() {
+        Some(g) => g,
+        None => return real(fd, buf, n, off),
+    };
+    let pending = write_before(fd);
+    let rc = real(fd, buf, n, off);
+    write_after(pending, rc >= 0);
+    rc
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pwrite(fd: c_int, buf: *const c_void, n: size_t, off: off_t) -> ssize_t {
+    pwrite64(fd, buf, n, off)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pwritev(
+    fd: c_int,
+    iov: *const libc::iovec,
+    n: c_int,
+    off: off_t,
+) -> ssize_t {
+    let real = real!(b"pwritev\0", PwritevFn);
+    if !armed() {
+        return real(fd, iov, n, off);
+    }
+    let _g = match Reentry::acquire() {
+        Some(g) => g,
+        None => return real(fd, iov, n, off),
+    };
+    let pending = write_before(fd);
+    let rc = real(fd, iov, n, off);
+    write_after(pending, rc >= 0);
+    rc
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pwritev2(
+    fd: c_int,
+    iov: *const libc::iovec,
+    n: c_int,
+    off: off_t,
+    flags: c_int,
+) -> ssize_t {
+    let real = real!(b"pwritev2\0", Pwritev2Fn);
+    if !armed() {
+        return real(fd, iov, n, off, flags);
+    }
+    let _g = match Reentry::acquire() {
+        Some(g) => g,
+        None => return real(fd, iov, n, off, flags),
+    };
+    let pending = write_before(fd);
+    let rc = real(fd, iov, n, off, flags);
+    write_after(pending, rc >= 0);
+    rc
+}
+
+// The descriptor that receives the bytes is the one whose file changes, and
+// it is the only one that needs keeping; the source is only read.
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sendfile(out: c_int, infd: c_int, off: *mut off_t, n: size_t) -> ssize_t {
+    let real = real!(b"sendfile\0", SendfileFn);
+    if !armed() {
+        return real(out, infd, off, n);
+    }
+    let _g = match Reentry::acquire() {
+        Some(g) => g,
+        None => return real(out, infd, off, n),
+    };
+    let pending = write_before(out);
+    let rc = real(out, infd, off, n);
+    write_after(pending, rc >= 0);
+    rc
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sendfile64(out: c_int, infd: c_int, off: *mut i64, n: size_t) -> ssize_t {
+    sendfile(out, infd, off as *mut off_t, n)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn copy_file_range(
+    fd_in: c_int,
+    off_in: *mut i64,
+    fd_out: c_int,
+    off_out: *mut i64,
+    n: size_t,
+    flags: c_uint,
+) -> ssize_t {
+    let real = real!(b"copy_file_range\0", CopyRangeFn);
+    if !armed() {
+        return real(fd_in, off_in, fd_out, off_out, n, flags);
+    }
+    let _g = match Reentry::acquire() {
+        Some(g) => g,
+        None => return real(fd_in, off_in, fd_out, off_out, n, flags),
+    };
+    let pending = write_before(fd_out);
+    let rc = real(fd_in, off_in, fd_out, off_out, n, flags);
+    write_after(pending, rc >= 0);
+    rc
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn splice(
+    fd_in: c_int,
+    off_in: *mut i64,
+    fd_out: c_int,
+    off_out: *mut i64,
+    n: size_t,
+    flags: c_uint,
+) -> ssize_t {
+    let real = real!(b"splice\0", SpliceFn);
+    if !armed() {
+        return real(fd_in, off_in, fd_out, off_out, n, flags);
+    }
+    let _g = match Reentry::acquire() {
+        Some(g) => g,
+        None => return real(fd_in, off_in, fd_out, off_out, n, flags),
+    };
+    let pending = write_before(fd_out);
+    let rc = real(fd_in, off_in, fd_out, off_out, n, flags);
+    write_after(pending, rc >= 0);
+    rc
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tee(fd_in: c_int, fd_out: c_int, n: size_t, flags: c_uint) -> ssize_t {
+    let real = real!(
+        b"tee\0",
+        unsafe extern "C" fn(c_int, c_int, size_t, c_uint) -> ssize_t
+    );
+    if !armed() {
+        return real(fd_in, fd_out, n, flags);
+    }
+    let _g = match Reentry::acquire() {
+        Some(g) => g,
+        None => return real(fd_in, fd_out, n, flags),
+    };
+    let pending = write_before(fd_out);
+    let rc = real(fd_in, fd_out, n, flags);
+    write_after(pending, rc >= 0);
+    rc
+}
+
+// A descriptor number outlives the file behind it only until it is closed, so
+// the two calls that can point it somewhere else forget what was learned.
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn close(fd: c_int) -> c_int {
+    let real = real!(b"close\0", unsafe extern "C" fn(c_int) -> c_int);
+    let rc = real(fd);
+    if rc == 0 && armed() {
+        tls(|t| t.forget(fd));
+    }
+    rc
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn close_range(first: c_uint, last: c_uint, flags: c_int) -> c_int {
+    let real = real!(
+        b"close_range\0",
+        unsafe extern "C" fn(c_uint, c_uint, c_int) -> c_int
+    );
+    let rc = real(first, last, flags);
+    if rc == 0 && armed() {
+        tls(|t| t.forget_all());
+    }
+    rc
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dup2(old: c_int, new: c_int) -> c_int {
+    let real = real!(b"dup2\0", unsafe extern "C" fn(c_int, c_int) -> c_int);
+    let rc = real(old, new);
+    if rc >= 0 && armed() {
+        tls(|t| t.forget(new));
+    }
+    rc
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dup3(old: c_int, new: c_int, flags: c_int) -> c_int {
+    let real = real!(
+        b"dup3\0",
+        unsafe extern "C" fn(c_int, c_int, c_int) -> c_int
+    );
+    let rc = real(old, new, flags);
+    if rc >= 0 && armed() {
+        tls(|t| t.forget(new));
+    }
+    rc
+}
 // --------------------------------------------------------------- open
 
 fn open_pre(
@@ -1142,7 +1442,12 @@ fn open_post(ok: bool, abs: &[u8; PMAX], bak: &[u8; PMAX], kind: Kind) {
     if ok {
         match kind {
             Kind::Saved => jwrite(b"mod", &[cbytes(abs), cbytes(bak)]),
-            Kind::Created => jwrite(b"create", &[cbytes(abs)]),
+            Kind::Created => {
+                if let Some(dir) = sys::session_dir() {
+                    mark_created(cbytes(abs), dir);
+                }
+                jwrite(b"create", &[cbytes(abs)]);
+            }
             Kind::Lost => jwrite(b"lost", &[cbytes(abs), b"write"]),
             _ => {}
         }
@@ -1168,6 +1473,11 @@ fn open_common(dirfd: c_int, path: *const c_char, flags: c_int, mode: mode_t) ->
     };
     let fd = unsafe { real(dirfd, path, flags, mode) };
     open_post(fd >= 0, &abs, &bak, kind);
+    // a file whose backup is taken here, or one this session created, needs
+    // nothing from the write hooks: say so once, at the descriptor
+    if fd >= 0 && matches!(kind, Kind::Created | Kind::Saved) {
+        tls(|t| t.mark_clean(fd));
+    }
     fd
 }
 

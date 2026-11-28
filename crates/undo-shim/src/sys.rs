@@ -40,7 +40,9 @@ macro_rules! real {
         if p.is_null() {
             p = $crate::sys::dlsym($name);
             if p.is_null() {
-                return $crate::sys::fail(libc::ENOSYS);
+                // `as _` so that a hook returning ssize_t fails with -1 and
+                // one returning int fails with -1 alike
+                return $crate::sys::fail(libc::ENOSYS) as _;
             }
             CACHE.store(p, core::sync::atomic::Ordering::Relaxed);
         }
@@ -270,6 +272,10 @@ pub fn join(dir: &[u8], suffix: &[u8], out: &mut [u8; PMAX]) -> Option<usize> {
 
 // ---------------------------------------------------------------- reentry
 
+/// How many descriptors a thread remembers as needing no capture. A write
+/// loop touches a handful; running past this only costs a probe.
+const CLEAN_FDS: usize = 24;
+
 /// Per-thread state. `thread_local!` with a const initialiser allocates
 /// nothing and registers no destructor, which is what makes it safe to
 /// touch from inside `open()`.
@@ -281,6 +287,14 @@ pub struct Tls {
     pub bfd: c_int,
     pub bdir: [u8; PMAX],
     pub blen: usize,
+    /// descriptors whose file needs nothing kept: the file behind a
+    /// descriptor cannot change without `close` or `dup2`, and both forget it
+    clean: [c_int; CLEAN_FDS],
+    nclean: usize,
+    slot: usize,
+    /// scratch for the write hooks, which need a path and a backup path
+    pub wabs: [u8; PMAX],
+    pub wbak: [u8; PMAX],
 }
 
 impl Tls {
@@ -293,7 +307,44 @@ impl Tls {
             bfd: -1,
             bdir: [0; PMAX],
             blen: 0,
+            clean: [-1; CLEAN_FDS],
+            nclean: 0,
+            slot: 0,
+            wabs: [0; PMAX],
+            wbak: [0; PMAX],
         }
+    }
+
+    pub fn is_clean(&self, fd: c_int) -> bool {
+        self.clean[..self.nclean].contains(&fd)
+    }
+
+    pub fn mark_clean(&mut self, fd: c_int) {
+        if self.is_clean(fd) {
+            return;
+        }
+        if self.nclean < CLEAN_FDS {
+            self.clean[self.nclean] = fd;
+            self.nclean += 1;
+        } else {
+            self.clean[self.slot] = fd;
+            self.slot = (self.slot + 1) % CLEAN_FDS;
+        }
+    }
+
+    pub fn forget(&mut self, fd: c_int) {
+        for i in 0..self.nclean {
+            if self.clean[i] == fd {
+                self.nclean -= 1;
+                self.clean[i] = self.clean[self.nclean];
+                return;
+            }
+        }
+    }
+
+    pub fn forget_all(&mut self) {
+        self.nclean = 0;
+        self.slot = 0;
     }
 }
 
