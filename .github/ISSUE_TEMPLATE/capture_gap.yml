@@ -24,7 +24,7 @@ body:
     attributes:
       label: Smallest reproducer
       description: How you noticed, ideally a few lines that lose a file.
-      render: console
+      render: shell
     validations:
       required: true
 

@@ -37,7 +37,7 @@ body:
         The smallest sequence that shows it. If the journal is involved, include
         the lines for the session -- `undo log` gives the id, `undo show <id>` the
         entries.
-      render: console
+      render: shell
       placeholder: |
         $ undo run -- mv notes.md draft.md
         undo: captured 1 change, run 'undo' to revert
