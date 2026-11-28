@@ -51,6 +51,20 @@ fn checkpoints_name_sessions_and_prune_cleanly() {
     assert!(checkpoint::get("gone").is_err());
     assert_eq!(checkpoint::list().unwrap().len(), 1);
 
+    // A ttl turns a checkpoint into something that cleans up after itself;
+    // without one it survives until it is removed, as before.
+    checkpoint::create_until("forever", "200", None).unwrap();
+    checkpoint::create_until("moment", "200", Some(0)).unwrap();
+    checkpoint::create_until("later", "200", Some(3600)).unwrap();
+    let now = checkpoint::now();
+    assert!(checkpoint::get("moment").unwrap().expired(now));
+    assert!(!checkpoint::get("later").unwrap().expired(now));
+    assert!(checkpoint::get("forever").unwrap().expires.is_none());
+    assert_eq!(checkpoint::prune().unwrap(), 1);
+    assert!(checkpoint::get("moment").is_err());
+    assert!(checkpoint::get("later").is_ok());
+    assert!(checkpoint::get("forever").is_ok());
+
     checkpoint::clear().unwrap();
     assert!(checkpoint::list().unwrap().is_empty());
     let _ = fs::remove_dir_all(&store);

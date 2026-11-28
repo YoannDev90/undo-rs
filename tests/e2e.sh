@@ -339,6 +339,16 @@ id=$(cat "$UNDO_DATA_DIR/checkpoints/draft")
 [[ $? -eq 2 ]] && ok "checkpoint rejects a bad name" || no "checkpoint rejects a bad name"
 "$bin" restore draft >/dev/null 2>&1
 [[ $? -eq 1 ]] && ok "restore reports an unknown checkpoint" || no "restore reports an unknown checkpoint"
+printf 'ttl\n' >"$c/c3.txt"
+run "$c" 'rm c3.txt'
+"$bin" checkpoint short-lived --ttl 1s >/dev/null 2>&1
+[[ $("$bin" checkpoints) == *"expires in"* ]] && ok "a ttl shows on the checkpoint" || no "a ttl shows on the checkpoint"
+"$bin" checkpoints --json | python3 -c 'import json,sys; d=json.load(sys.stdin); assert any(c.get("expires") for c in d["checkpoints"])' 2>/dev/null && ok "and in its json" || no "and in its json"
+sleep 2
+"$bin" gc >/dev/null 2>&1
+[[ ! -f $UNDO_DATA_DIR/checkpoints/short-lived ]] && ok "gc drops a checkpoint whose ttl ran out" || no "gc drops a checkpoint whose ttl ran out"
+"$bin" checkpoint bogus --ttl soon >/dev/null 2>&1
+[[ $? -eq 2 ]] && ok "a ttl that is not a duration is rejected" || no "a ttl that is not a duration is rejected"
 export UNDO_DATA_DIR=$old_store
 
 echo "== run --json =="

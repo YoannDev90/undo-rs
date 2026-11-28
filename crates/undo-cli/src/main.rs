@@ -552,11 +552,32 @@ fn cmd_pin(args: &[String], pin: bool) -> i32 {
 /// `undo checkpoint <name> [id]`: name the state before a session. The
 /// session is protected from `gc` for as long as the checkpoint exists.
 fn cmd_checkpoint(args: &[String]) -> i32 {
-    let Some(name) = args.first() else {
-        eprintln!("undo: usage: undo checkpoint <name> [id]");
+    let mut ttl: Option<u64> = None;
+    let mut pos: Vec<&str> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--ttl" => match args.get(i + 1).and_then(|v| util::parse_duration(v)) {
+                Some(d) => {
+                    ttl = Some(d.as_secs().max(1));
+                    i += 2;
+                }
+                None => {
+                    eprintln!("undo: checkpoint --ttl needs a duration like 30m, 2h or 7d");
+                    return 2;
+                }
+            },
+            other => {
+                pos.push(other);
+                i += 1;
+            }
+        }
+    }
+    let Some(&name) = pos.first() else {
+        eprintln!("undo: usage: undo checkpoint <name> [id] [--ttl 7d]");
         return 2;
     };
-    if args.len() > 2 {
+    if pos.len() > 2 {
         eprintln!("undo: checkpoint takes a name and at most one id");
         return 2;
     }
@@ -564,7 +585,7 @@ fn cmd_checkpoint(args: &[String]) -> i32 {
         eprintln!("undo: invalid checkpoint name {name:?}");
         return 2;
     }
-    let s = match args.get(1) {
+    let s = match pos.get(1) {
         Some(id) => match sess::get(id) {
             Ok(s) => s,
             Err(_) => {
@@ -580,10 +601,14 @@ fn cmd_checkpoint(args: &[String]) -> i32 {
             }
         },
     };
-    match checkpoint::create(name, &s.id) {
+    match checkpoint::create_until(name, &s.id, ttl) {
         Ok(()) => {
+            let until = match ttl {
+                Some(t) => format!(", expires in {}", span(t)),
+                None => String::new(),
+            };
             println!(
-                "checkpoint {name:?} -> {}  ($ {}, {})",
+                "checkpoint {name:?} -> {}  ($ {}, {}{until})",
                 s.short_id(),
                 s.cmd,
                 changes(s.entries.len())
@@ -594,6 +619,21 @@ fn cmd_checkpoint(args: &[String]) -> i32 {
             eprintln!("undo: {e}");
             1
         }
+    }
+}
+
+/// A duration in seconds as the largest unit, rounded up: `7d`, `2h`, `30m`.
+fn span(secs: u64) -> String {
+    const DAY: u64 = 86_400;
+    const HOUR: u64 = 3_600;
+    if secs > DAY {
+        format!("{}d", secs.div_ceil(DAY))
+    } else if secs > HOUR {
+        format!("{}h", secs.div_ceil(HOUR))
+    } else if secs > 60 {
+        format!("{}m", secs.div_ceil(60))
+    } else {
+        format!("{secs}s")
     }
 }
 
@@ -610,17 +650,25 @@ fn cmd_checkpoints(json: bool) -> i32 {
             .iter()
             .map(|c| match sess::get(&c.id) {
                 Ok(s) => format!(
-                    "{{\"name\":{},\"id\":{},\"when\":{},\"changes\":{},\"command\":{}}}",
+                    "{{\"name\":{},\"id\":{},\"when\":{},\"changes\":{},\"command\":{}{}}}",
                     jstr(&c.name),
                     jstr(&s.id),
                     jstr(&s.when()),
                     s.entries.len(),
-                    jstr(&s.cmd)
+                    jstr(&s.cmd),
+                    match c.expires {
+                        Some(e) => format!(",\"expires\":{e}"),
+                        None => String::new(),
+                    }
                 ),
                 Err(_) => format!(
-                    "{{\"name\":{},\"id\":{},\"missing\":true}}",
+                    "{{\"name\":{},\"id\":{},\"missing\":true{}}}",
                     jstr(&c.name),
-                    jstr(&c.id)
+                    jstr(&c.id),
+                    match c.expires {
+                        Some(e) => format!(",\"expires\":{e}"),
+                        None => String::new(),
+                    }
                 ),
             })
             .collect();
@@ -631,17 +679,23 @@ fn cmd_checkpoints(json: bool) -> i32 {
         println!("no checkpoints");
         return 0;
     }
+    let now = checkpoint::now();
     for c in all {
+        let left = match c.expires {
+            Some(e) if e <= now => "  (expired)".to_string(),
+            Some(e) => format!("  (expires in {})", span((e - now).max(1))),
+            None => String::new(),
+        };
         match sess::get(&c.id) {
             Ok(s) => println!(
-                "{:<20}  {}  {}  {}  {}",
+                "{:<20}  {}  {}  {}  {}{left}",
                 c.name,
                 s.short_id(),
                 s.when(),
                 changes(s.entries.len()),
                 truncate(&s.cmd, 50)
             ),
-            Err(_) => println!("{:<20}  {}  (session is gone)", c.name, c.id),
+            Err(_) => println!("{:<20}  {}  (session is gone){left}", c.name, c.id),
         }
     }
     0
