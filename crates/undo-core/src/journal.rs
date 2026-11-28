@@ -22,8 +22,8 @@ pub enum Op {
     Rmlink,
     /// path, backup -> swap the backup back in
     Mod,
-    /// path, offset, len, old size, fallocate mode, backup|- -> put the range
-    /// back, or punch it again on redo
+    /// path, offset, len, old size, fallocate mode, backup|-, saved len -> put
+    /// the window back, or replay the call on redo
     Range,
     /// path, kind (r/p/s/c/b), mode, rdev -> unlink it, or make it again
     Node,
@@ -261,11 +261,13 @@ mod tests {
                 b"4194304",
                 b"3",
                 b"/s/data/1-2",
+                b"65536",
             ],
         );
         let parsed = parse(&line);
         assert_eq!(parsed.len(), 1);
         assert_eq!(parsed[0].op, Op::Range);
+        assert_eq!(parsed[0].text(6), "65536");
         assert_eq!(parsed[0].path(0), Some(Path::new("/a/big.bin")));
         assert_eq!(parsed[0].text(1), "4096");
         assert_eq!(parsed[0].text(2), "65536");

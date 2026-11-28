@@ -368,9 +368,13 @@ fn splice_back(
         end - off,
     );
     match backup {
-        Some(bak) => copy_at(bak, fd, off, end - off),
-        None => Ok(()),
+        Some(bak) => copy_at(bak, fd, off, end - off)?,
+        None => {}
     }
+    // a collapse shortened the file and an insert lengthened it; the saved
+    // window holds the size it had, and the copy above keeps holes, so the
+    // size is set rather than assumed
+    file.set_len(old)
 }
 
 /// Re-applies the clearing for a redo. A later full copy of the same file, if
@@ -695,13 +699,17 @@ fn apply_one(
             else {
                 skip!("unreadable range entry");
             };
+            // the length of the saved window, which is the call's length for a
+            // punch but the whole tail for a collapse or an insert; entries
+            // written before that field existed fall back to the old reading
+            let saved = field(6).unwrap_or_else(|| len.min(old.saturating_sub(off)));
             let has_bak = !e.field(5).is_empty() && e.field(5) != b"-";
             if undo {
                 if !exists(p(0)) {
                     skip!("file is gone");
                 }
                 act!();
-                splice_back(p(0), off, len, old, has_bak.then(|| p(5)))?;
+                splice_back(p(0), off, saved, old, has_bak.then(|| p(5)))?;
             } else {
                 if !exists(p(0)) {
                     skip!("file is gone");

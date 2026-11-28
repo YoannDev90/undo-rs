@@ -993,29 +993,29 @@ pub unsafe extern "C" fn fallocate(fd: c_int, mode: c_int, offset: off_t, len: o
     let mut bak = [0u8; PMAX];
     let mut have = false;
     let clearing = fallocate_clears_window(mode);
-    // start, len, old size: what the journal needs to put the window back
+    // start, saved, len, old size: what the journal needs to put it back
     let mut window = None;
     if fd_path(fd, &mut abs).is_none() {
         return real(fd, mode, offset, len);
     }
-    if clearing {
-        if let Some(st) = lstat(&abs) {
-            // A full copy of this file already in the session covers the
-            // window too, and its swap restores it on undo and redo alike, so
-            // the window is not saved a second time.
-            if !ignored(cbytes(&abs)) && !mod_seen(cbytes(&abs), dir) {
-                let start = offset.max(0) as u64;
-                let want = len.max(0) as u64;
-                let old = st.st_size.max(0) as u64;
-                let end = (start + want).min(old);
-                if start < end {
-                    have = save_range(&abs, start, end - start, &mut bak);
-                }
-                window = Some((start, want, old));
+    if let Some(st) = lstat(&abs) {
+        // A full copy of this file already in the session covers the window
+        // too, and its swap restores it on undo and redo alike, so the window
+        // is not saved a second time.
+        if !ignored(cbytes(&abs)) && !mod_seen(cbytes(&abs), dir) {
+            let start = offset.max(0) as u64;
+            let want = len.max(0) as u64;
+            let old = st.st_size.max(0) as u64;
+            let tail = old.saturating_sub(start);
+            // A punch or a zero range clears one window; a collapse or an
+            // insert moves everything that follows the offset, so the saved
+            // window is the tail.
+            let saved = if clearing { want.min(tail) } else { tail };
+            if saved > 0 {
+                have = save_range(&abs, start, saved, &mut bak);
             }
+            window = Some((start, saved, want, old));
         }
-    } else {
-        have = backup_for_mod(&abs, &mut bak, dir);
     }
     let rc = real(fd, mode, offset, len);
     if rc != 0 {
@@ -1028,16 +1028,18 @@ pub unsafe extern "C" fn fallocate(fd: c_int, mode: c_int, offset: off_t, len: o
         // The window held data and it could not be saved: say so rather than
         // journal a range whose backup is missing, which would make undo
         // punch out bytes it never kept.
-        Some((start, want, old)) if !have && start < (start + want).min(old) => {
+        Some((_, saved, _, _)) if !have && saved > 0 => {
             jwrite(b"lost", &[cbytes(&abs), b"fallocate"]);
         }
-        Some((start, want, old)) => {
+        Some((start, saved, want, old)) => {
             let mut n_off = [0u8; 24];
             let mut n_len = [0u8; 24];
+            let mut n_sav = [0u8; 24];
             let mut n_old = [0u8; 24];
             let mut n_mode = [0u8; 24];
             let lo = sys::fmt_u64(start, &mut n_off);
             let ll = sys::fmt_u64(want, &mut n_len);
+            let ls = sys::fmt_u64(saved, &mut n_sav);
             let lb = sys::fmt_u64(old, &mut n_old);
             let lm = sys::fmt_u64(mode as u32 as u64, &mut n_mode);
             jwrite(
@@ -1049,6 +1051,7 @@ pub unsafe extern "C" fn fallocate(fd: c_int, mode: c_int, offset: off_t, len: o
                     &n_old[..lb],
                     &n_mode[..lm],
                     if have { cbytes(&bak) } else { &b"-"[..] },
+                    &n_sav[..ls],
                 ],
             );
         }

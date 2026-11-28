@@ -119,8 +119,11 @@ Everything in `crates/undo-shim` runs inside someone else's libc call:
   something, and it reuses `find_shim`/`preload` from `main.rs` rather than
   reimplementing capture. A new tool should map to a CLI verb the same way.
   `fallocate(PUNCH_HOLE|ZERO_RANGE)` is captured as a `range` entry holding
-  only the cleared window; `COLLAPSE_RANGE`/`INSERT_RANGE` still take a
-  whole `mod`. A `range` is skipped when a full copy of the file is already
+  only the cleared window; `COLLAPSE_RANGE`/`INSERT_RANGE` use the same entry
+  with the tail from the offset, and its last field is the length of that
+  window, because those calls change the size too and the saved window is not
+  the length the call named. An older entry without that field falls back to
+  `min(len, old - off)`, its only possible reading then. A `range` is skipped when a full copy of the file is already
   in the session, because that copy's swap restores the window anyway, and
   `range` and `node` are the ops the C original never wrote (its journal
   reader cannot read ours, and ours never has to read theirs).

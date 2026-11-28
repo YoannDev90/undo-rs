@@ -40,7 +40,7 @@ Working, and tested against real filesystem operations:
 | `renameat2(RENAME_EXCHANGE)` | both names | swapped back |
 | `truncate`, `truncate64`, `ftruncate`, `ftruncate64` | copy or reflink, holes kept | restored |
 | `fallocate(PUNCH_HOLE, ZERO_RANGE)` | the cleared window, holes kept | window written back |
-| `fallocate(COLLAPSE_RANGE, INSERT_RANGE)` | copy or reflink | restored |
+| `fallocate(COLLAPSE_RANGE, INSERT_RANGE)` | the tail from the offset | restored |
 | `mkdir`, `mkdirat` | path, inherited ACLs and an explicit mode | removed |
 | `symlink`, `symlinkat`, `link`, `linkat` | path recorded | removed |
 | `mkfifo`, `mkfifoat`, `mknod`, `mknodat`, `bind` on a unix socket | path, file type, mode, rdev | removed, or made again |
@@ -243,10 +243,13 @@ gives the holes back instead of a fully allocated copy of zeros.
 it on. A punch or a zero range only clears a window, so only that window is
 saved, extent by extent: a 4 MiB file with 64 KiB punched costs 64 KiB in the
 session, and undo writes the window back with its holes and truncates the
-file if the call had grown it. The other two modes move data around and have
-no window to blame, so `COLLAPSE_RANGE` and `INSERT_RANGE` still take a whole
-copy. Plain allocation changes no content and is left alone. One case is
-skipped on purpose: when the session already holds a full copy of the file,
+file if the call had grown it. The other two modes move everything after the
+offset, so `COLLAPSE_RANGE` and `INSERT_RANGE` save the tail from that offset:
+a collapse of 4 KiB into a 1 GiB file costs the file minus 4 KiB, and an
+insert costs the file minus the offset. Undo writes the tail back at the
+offset and sets the size the file had, which is what the two calls change.
+Plain allocation changes no content and is left alone. One case is skipped on
+purpose: when the session already holds a full copy of the file,
 that copy restores the window too, so no second backup is taken. Sparse files
 skip the content store, whose copy is a plain write of the logical bytes and
 would fill their holes back in.
@@ -349,7 +352,10 @@ covers ACLs on `mkdir`/`rmdir` (restored through undo and redo) and a
 sparse again. The punch is also tested through a descriptor that exists
 before the session is armed, where nothing has copied the file: the session
 must then hold one window (64 KiB for a 4 MiB file), undo must restore the
-data, and redo must punch it out again. The content store has its own block: identical files stored
+data, and redo must punch it out again. A collapse and an insert go through
+the same descriptor: the session holds the tail from the offset (12 KiB for a
+16 KiB file), undo puts the tail back with the size the file had, and redo
+moves it again. The content store has its own block: identical files stored
 once and shared, the content hash as the blob name, a restore that
 materialises a private copy, metadata that differs not being deduplicated,
 and `purge` emptying `blobs/`. Sparse files now go through the store: a
@@ -486,10 +492,11 @@ the mode it records is the mask. Backups are copied extent by extent
 (`SEEK_DATA`/`SEEK_HOLE`), so a sparse file stays sparse through an undo, and
 `fallocate` with `PUNCH_HOLE` or `ZERO_RANGE` is captured as a `range` entry
 that holds the cleared window only, so a punch in a 4 GiB file saves 64 KiB
-rather than the file, and the entry re-applies the same call on redo. The
-journal op is an addition the original never wrote, and `undo` only ever
-reads journals it wrote itself. What is left are `COLLAPSE_RANGE` and
-`INSERT_RANGE`, which move data and still take the whole file.
+rather than the file, and the entry re-applies the same call on redo.
+`COLLAPSE_RANGE` and `INSERT_RANGE` use the same entry with the tail from the
+offset as its window, plus the size the file had, because those two calls
+also change the size. The journal op is an addition the original never
+wrote, and `undo` only ever reads journals it wrote itself.
 
 **5. Named checkpoints.** In: `undo checkpoint <name> [id] [--ttl 7d]` writes
 the session id into `checkpoints/<name>` and, with a ttl, an expiry line;

@@ -665,6 +665,39 @@ redo "$c"
 [[ $(stat -c %s "$c/small.txt") -eq 65536 ]] &&
     ok "redo zeroes it again" || no "redo zeroes it again"
 
+# A collapse or an insert moves everything after the offset, so what is saved
+# is the tail from the offset, not the file and not the window the call named.
+for mode in 8 32; do
+    c=$(fresh)
+    head -c 16384 /dev/urandom >"$c/tail.bin"
+    want=$(sha256sum "$c/tail.bin" | cut -d' ' -f1)
+    run "$c" 'printf marker > marker.txt'
+    sid=$("$bin" list --json | python3 -c 'import json,sys; print(json.load(sys.stdin)[0]["id"])')
+    env -u UNDO_SESSION LD_PRELOAD=$lib \
+        python3 "$work/falloc.py" "$c/tail.bin" "$UNDO_DATA_DIR/sessions/$sid" \
+        $mode 4096 4096 2>/dev/null
+    when=$([[ $mode == 8 ]] && echo "a collapse" || echo "an insert")
+    size=$([[ $mode == 8 ]] && echo 12288 || echo 20480)
+    [[ $(stat -c %s "$c/tail.bin") -eq $size ]] &&
+        ok "$when range moves the tail" || no "$when range moves the tail"
+    grep -q "^range.*$mode.*12288$" "$UNDO_DATA_DIR/sessions/$sid/journal" &&
+        ok "the $when is journalled with the tail it moved" ||
+        no "the $when is journalled with the tail it moved"
+    stored=$(du -sb "$UNDO_DATA_DIR/sessions/$sid/data" | cut -f1)
+    [[ $stored -lt 16384 ]] &&
+        ok "only the tail is kept ($stored bytes for a 16 KiB file)" ||
+        no "only the tail is kept ($stored bytes for a 16 KiB file)"
+    undo "$c"
+    [[ $(stat -c %s "$c/tail.bin") -eq 16384 &&
+        $(sha256sum "$c/tail.bin" | cut -d' ' -f1) == "$want" ]] &&
+        ok "undo puts the tail back after $when" ||
+        no "undo puts the tail back after $when"
+    redo "$c"
+    [[ $(stat -c %s "$c/tail.bin") -eq $size ]] &&
+        ok "redo moves the tail again for $when" ||
+        no "redo moves the tail again for $when"
+done
+
 c=$(fresh)
 sparse_make "$c/g"
 want=$(sha256sum "$c/g" | cut -d' ' -f1)
