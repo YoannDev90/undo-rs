@@ -490,10 +490,17 @@ answered with `notifications/resources/updated` after every mutating tool
 call. What is left is nothing specific: the next step is whatever an agent
 asks for.
 
-**8. Performance.** Every intercepted call does a `getenv`, a TLS lookup, an
-`lstat` and an ignore scan. Per-directory ignore verdicts cached in the shim,
-`statx(AT_STATX_DONT_SYNC)` instead of `lstat`, and a `hyperfine` benchmark
-of `make -j` under the shim would tell you what any of it costs.
+**8. Performance.** Measured, not guessed: `tests/bench.sh` and the table in
+[What it costs](#what-it-costs). Intercepting a call turned out to be free at
+that resolution, so the `getenv`, the TLS lookup and the ignore scan that a
+suspicious reader would optimize first are not where the time goes; what is
+left is the backup, which is what it is. That closes the two ideas that
+looked obvious in the abstract — `statx(AT_STATX_DONT_SYNC)` instead of
+`lstat`, and per-directory ignore verdicts — as unmeasured micro-wins on a
+path that does not show up, and it is why the cwd cache was rejected rather
+than written. What would still be worth doing is the workload nobody has
+measured: `make -j` or a `cargo build` under the shim, where the number of
+files dwarfs the size of any one change.
 
 ## License
 
