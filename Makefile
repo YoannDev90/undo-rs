@@ -2,12 +2,16 @@ PREFIX ?= $(HOME)/.local
 DESTDIR ?=
 CARGO ?= cargo
 
-.PHONY: all build test e2e install clean
+.PHONY: all build test e2e completions install uninstall clean
 
 all: build
 
 build:
 	$(CARGO) build --release
+
+# Needs zsh and fish; the script says so instead of passing quietly.
+completions:
+	bash tests/completions.sh
 
 test:
 	$(CARGO) test

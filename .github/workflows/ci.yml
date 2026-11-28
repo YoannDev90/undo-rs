@@ -36,3 +36,17 @@ jobs:
 
       - name: Differential (skips without the C shim)
         run: sh tests/differential.sh
+
+  # The bash completion is covered by the end-to-end suite; zsh and fish are
+  # not installed on the runner, so they get their own job rather than being
+  # shipped unchecked.
+  completions:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install zsh and fish
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends zsh fish
+      - name: Completions
+        run: bash tests/completions.sh

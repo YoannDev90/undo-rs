@@ -296,6 +296,7 @@ cargo test                     # unit tests
 make test                      # unit tests + tests/e2e.sh against a temp store
 make e2e                       # the end-to-end suite against the release build
 tests/bench.sh                 # what the shim costs, per kind of change
+make completions               # bash, zsh and fish, each asked what it offers
 ./install.sh --prefix ~/.local # binary, shim, hooks, completions, manifest
 undo uninstall                 # remove exactly what install.sh wrote
 ```
@@ -337,6 +338,11 @@ applies them or says it could not. Two hardlinks of one inode are charged
 once by `gc`, and a checkpoint made with `--ttl` is dropped by `gc` when it
 runs out. `install.sh`/`undo uninstall` and the completions have their own
 block, including the bash completion answering `undo res` with `restore`.
+`tests/completions.sh` does the same for all three shells (it needs zsh and
+fish installed, and says so rather than passing quietly); writing it found
+two bugs in this repo — zsh read `$words[1]`, which is `undo` itself, so
+`undo restore` offered session ids instead of checkpoint names, and fish
+offered every flag of every verb.
 
 Then add the hook for your shell and open a new terminal:
 

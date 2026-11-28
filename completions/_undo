@@ -53,11 +53,16 @@ _undo() {
     case $state in
     sub) _describe -t commands 'undo' subs ;;
     args)
-        case $words[1] in
+        # $words[1] is the command itself; $words[2] is the verb.
+        case $words[2] in
         show | diff | apply | redo | pin | unpin | undo) _undo_ids ;;
         restore | uncheckpoint) _undo_checkpoint_names ;;
+        log) _arguments $flags '--since[only commands newer than this]:age' '--limit[how many lines]:n' ;;
+        gc) _arguments $flags '--auto[quiet, for the shell hook]' ;;
+        checkpoint) _arguments $flags '--ttl[expire after this long]:age' ;;
+        uninstall) _arguments $flags '--purge[also delete every stored session]' ;;
+        *) _arguments $flags ;;
         esac
-        _arguments $flags
         ;;
     esac
 }

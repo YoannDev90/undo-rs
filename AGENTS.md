@@ -100,10 +100,11 @@ Everything in `crates/undo-shim` runs inside someone else's libc call:
   it is used to walk up to a prefix: `bin/../share` silently defeats an
   equality check and the pruning then climbs past the prefix.
 - Completions live in `completions/` (bash, zsh, fish) and are installed to
-  the prefix's completion directories. `tests/e2e.sh` exercises the bash one
-  by sourcing it and calling `_undo` with `COMP_WORDS`/`COMP_CWORD` set; zsh
-  and fish are not installed on the runner, so they are kept simple on
-  purpose.
+  the prefix's completion directories. `tests/e2e.sh` covers the bash one;
+  `tests/completions.sh` covers all three (`make completions`, needs zsh and
+  fish) and CI runs it in its own job. In zsh, `$words[1]` is the command
+  itself — the verb is `$words[2]`; and in fish every flag completion needs
+  `__fish_seen_subcommand_from`, or every verb offers every flag.
 - `tests/bench.sh` measures the shim per kind of change (create, overwrite,
   unlink) by compiling a small C loop and running it plainly and armed. Keep
   the numbers in the README honest by re-running it rather than quoting the
