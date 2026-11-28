@@ -49,7 +49,10 @@ published release the way a user would. A release needs no changelog file:
 - `bootstrap.sh` — the same install for a machine with nothing: one branch per
   package manager (apt, dnf, yum, pacman, zypper, apk, xbps) to get the
   packages, Rust from rustup, then `exec install.sh`. It installs packages and
-  nothing else; the store and the settings are not its business.
+  nothing else; the store and the settings are not its business. Piped from
+  `curl` it is the whole one-line install, so with no `--version` and no tree
+  it resolves the newest release from the `releases/latest` redirect and takes
+  `install.sh` from that tag.
 - `README.md` — a front page: what it is, install, the everyday verbs, and a
   link per subject. Reference material lives in `docs/`, one file per subject
   (`commands`, `configuration`, `capture`, `internals`, `design`, `install`,

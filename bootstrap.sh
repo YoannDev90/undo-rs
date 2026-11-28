@@ -4,8 +4,18 @@
 #   ./bootstrap.sh                     build this tree and install into ~/.local
 #   ./bootstrap.sh --prefix /usr/local
 #   ./bootstrap.sh --version v0.1.0    install that release; no Rust needed
+#   ./bootstrap.sh --version latest    the newest release there is
 #   ./bootstrap.sh --deps-only         install the packages, stop there
 #   ./bootstrap.sh --dry-run           print every command, run none
+#
+# Piped from curl there is no tree next to the script, so with no --version the
+# default there is the latest release -- which makes the whole install one
+# line:
+#
+#   curl -fsSL https://raw.githubusercontent.com/YoannDev90/undo-rs/main/bootstrap.sh | sh
+#
+# "latest" is whatever github.com/<repo>/releases/latest redirects to, so the
+# tag comes from the redirect and not from a JSON call that can rate-limit.
 #
 # Distributions: Debian and Ubuntu (apt), Fedora and RHEL (dnf, or yum on 7
 # and 8), Arch (pacman), openSUSE (zypper), Alpine (apk), Void (xbps). A
@@ -36,6 +46,7 @@ set -eu
 prefix=${PREFIX:-$HOME/.local}
 version=
 deps_only=0
+deps=1
 dry=0
 pm=
 rust=rustup
@@ -53,8 +64,14 @@ usage:
   bootstrap.sh                     build this tree and install into ~/.local
   bootstrap.sh --prefix DIR        install into DIR instead
   bootstrap.sh --version v0.1.0    install that release; no Rust needed
+  bootstrap.sh --version latest    the newest release there is
   bootstrap.sh --deps-only         install the packages, stop there
   bootstrap.sh --dry-run           print every command, run none
+  bootstrap.sh --no-deps           install no packages; assume they are there
+
+piped from curl, with no tree and no --version, it installs the latest release:
+
+  curl -fsSL https://raw.githubusercontent.com/YoannDev90/undo-rs/main/bootstrap.sh | sh
 
 options:
   --pm apt|dnf|yum|pacman|zypper|apk|xbps   which package manager to use
@@ -78,6 +95,10 @@ while [ $# -gt 0 ]; do
         ;;
     --dry-run)
         dry=1
+        shift
+        ;;
+    --no-deps)
+        deps=0
         shift
         ;;
     --pm)
@@ -280,6 +301,30 @@ install_rust() {
 
 # ------------------------------------------------------------------- go
 
+repo=${UNDO_REPO:-YoannDev90/undo-rs}
+
+# The tag to install, when it was not named. GitHub answers
+# <repo>/releases/latest with a redirect to <repo>/releases/tag/<tag>, so the
+# tag is the last segment of the effective URL: no JSON, nothing to parse, and
+# nothing that starts failing when the API rate-limits. The second branch is
+# for a mirror that serves the tag as a body instead of redirecting.
+latest_tag() {
+    url=$(curl -sIL -o /dev/null -w '%{url_effective}' "$latest_url" 2>/dev/null) ||
+        url=
+    body=
+    case $url in
+    */tag/*)
+        printf '%s\n' "${url##*/tag/}"
+        return 0
+        ;;
+    esac
+    body=$(curl -fsSL "$latest_url" 2>/dev/null) || body=
+    case $body in
+    v[0-9]*) printf '%s\n' "${body%%[[:space:]]*}" ; return 0 ;;
+    esac
+    return 1
+}
+
 pm=$(detect_pm)
 case $pm in
 apt | dnf | yum | pacman | zypper | apk | xbps) ;;
@@ -287,20 +332,45 @@ unknown) die "cannot tell which package manager this is; say --pm (apt, dnf, yum
 *) die "--pm $pm is not one of apt, dnf, yum, pacman, zypper, apk, xbps" ;;
 esac
 
+# A tree to build is what a checkout has, and a piped script does not: there,
+# with no --version, the only honest default is the newest release.
+source_build=0
+if [ -z "$version" ] && [ -f "$here/Cargo.toml" ]; then
+    source_build=1
+fi
+
 printf 'bootstrap.sh: %s, %s\n' "$pm" "$(uname -m)"
 
-# The packages that come first are the ones that let a release be downloaded at
-# all, so they are installed for every mode; the build half is only needed
-# when there is something to compile.
-pm_update
-# shellcheck disable=SC2046  # the list is newline-separated on purpose
-pm_install $(runtime_packages)
+if [ "$deps" = 1 ]; then
+    # The runtime packages come first because they are what lets a release be
+    # downloaded at all; the build half is only needed when there is something
+    # to compile.
+    pm_update
+    # shellcheck disable=SC2046  # the list is newline-separated on purpose
+    pm_install $(runtime_packages)
+    if [ "$source_build" = 1 ]; then
+        # shellcheck disable=SC2046
+        pm_install $(build_packages)
+        if ! has cargo; then
+            install_rust
+        fi
+    fi
+else
+    printf 'bootstrap.sh: --no-deps, leaving the packages alone\n'
+fi
 
-if [ -z "$version" ]; then
-    # shellcheck disable=SC2046
-    pm_install $(build_packages)
-    if ! has cargo; then
-        install_rust
+tag=
+if [ "$source_build" = 0 ]; then
+    tag=${version:-latest}
+    latest_url=${UNDO_LATEST_URL:-https://github.com/$repo/releases/latest}
+    if [ "$tag" = latest ]; then
+        if [ "$dry" = 1 ]; then
+            printf 'would resolve the latest release from %s\n' "$latest_url"
+            tag=latest
+        else
+            tag=$(latest_tag) || die "could not tell which release is the latest ($latest_url); pass --version <tag>"
+            printf 'bootstrap.sh: latest release is %s\n' "$tag"
+        fi
     fi
 fi
 
@@ -311,35 +381,39 @@ fi
 
 # --------------------------------------------------------------- handoff
 
-if [ -n "$version" ]; then
-    if [ -x "$here/install.sh" ]; then
-        if [ "$dry" = 1 ]; then
-            printf 'would run: sh %s/install.sh --version %s --prefix %s\n' \
-                "$here" "$version" "$prefix"
-            exit 0
-        fi
-        exec sh "$here/install.sh" --version "$version" --prefix "$prefix"
-    fi
-    # Piped from curl there is no tree next to this script: take install.sh
-    # from the same tag, which is the file that knows how to fetch and check a
-    # tarball.
-    raw=${UNDO_RAW_BASE:-https://raw.githubusercontent.com/${UNDO_REPO:-YoannDev90/undo-rs}/$version}
+if [ "$source_build" = 1 ]; then
     if [ "$dry" = 1 ]; then
-        printf 'would fetch %s/install.sh, then run it with --version %s --prefix %s\n' \
-            "$raw" "$version" "$prefix"
+        printf 'would run: sh %s/install.sh --prefix %s\n' "$here" "$prefix"
         exit 0
     fi
-    tmp=$(mktemp -d)
-    trap 'rm -rf "$tmp"' EXIT INT TERM
-    curl -fsSL -o "$tmp/install.sh" "$raw/install.sh" ||
-        die "could not download $raw/install.sh"
-    exec sh "$tmp/install.sh" --version "$version" --prefix "$prefix"
+    exec sh "$here/install.sh" --prefix "$prefix"
 fi
 
-[ -f "$here/Cargo.toml" ] ||
-    die "no source tree next to bootstrap.sh; pass --version <tag> to install a release"
+if [ -x "$here/install.sh" ]; then
+    if [ "$dry" = 1 ]; then
+        printf 'would run: sh %s/install.sh --version %s --prefix %s\n' \
+            "$here" "$tag" "$prefix"
+        exit 0
+    fi
+    exec sh "$here/install.sh" --version "$tag" --prefix "$prefix"
+fi
+
+# Piped from curl there is no install.sh next to this script either: take the
+# one from the same tag, which is the file that knows how to fetch, check and
+# unpack a tarball. It does not carry the shell hooks itself -- the tarball it
+# downloads does.
+raw=${UNDO_RAW_BASE:-https://raw.githubusercontent.com/$repo/$tag}
 if [ "$dry" = 1 ]; then
-    printf 'would run: sh %s/install.sh --prefix %s\n' "$here" "$prefix"
+    # Nothing was resolved in a dry run, so the tag is still the word.
+    shown=$tag
+    [ "$shown" = latest ] && shown='<tag>'
+    printf 'would fetch %s/install.sh, then run it with --version %s --prefix %s\n' \
+        "${UNDO_RAW_BASE:-https://raw.githubusercontent.com/$repo/$shown}" \
+        "$shown" "$prefix"
     exit 0
 fi
-exec sh "$here/install.sh" --prefix "$prefix"
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT INT TERM
+curl -fsSL -o "$tmp/install.sh" "$raw/install.sh" ||
+    die "could not download $raw/install.sh"
+exec sh "$tmp/install.sh" --version "$tag" --prefix "$prefix"

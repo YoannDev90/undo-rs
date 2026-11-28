@@ -125,11 +125,18 @@ network, no cargo.
 
 ## The install path, per distribution
 
-`tests/bootstrap.sh` has two halves. The first is a `--dry-run` per package
+`tests/bootstrap.sh` has three parts. The first is a `--dry-run` per package
 manager -- apt, dnf, yum, pacman, zypper, apk, xbps -- where the command is
 checked as a string, so a flag added to one family does not silently land in
 another. It also pins the split the script exists for: a release install must
 not mention Rust, and `libgcc` must be there on Alpine and absent on glibc.
+
+Between the two sits the one-line install: a stand-in GitHub (a `python3`
+server where `/latest` redirects, the tag serves `install.sh`, the release
+serves a tarball staged by `dist.sh`) is asked for it by `curl ... | sh` with
+no argument at all, and its request log proves the tag came from the redirect
+and the bytes came over the wire. Pinned `--version` must never touch
+`/latest`, and a repo with no releases must say so instead of failing in curl.
 
 The second half runs it for real: `--deps-only` in `alpine:3.24` and `debian:12`
 (twice on Alpine, because a second run is what a user does after a failure),

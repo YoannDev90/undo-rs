@@ -17,15 +17,26 @@ $ cat x          # back
 
 ## Install
 
+One line, on any distribution:
+
 ```sh
-./bootstrap.sh                                            # any distribution
-./install.sh --version v0.1.0                             # a published tarball
-cargo build --release && ./install.sh --prefix ~/.local    # from a checkout
+curl -fsSL https://raw.githubusercontent.com/YoannDev90/undo-rs/main/bootstrap.sh | sh
 ```
 
-`bootstrap.sh` is for a machine that has nothing yet: it installs the packages
-Debian, Fedora, Arch, openSUSE, Alpine and Void call them, brings Rust when it
-has to build, and hands over to `install.sh`.
+It works out which package manager this machine has (apt, dnf, yum, pacman,
+zypper, apk, xbps), installs the few packages a release needs -- `libgcc` too
+on Alpine, where the musl binary needs it -- resolves the latest release from
+`releases/latest`, checks the checksum and installs into `~/.local`. No Rust,
+no build, no sudo unless a package is missing.
+
+From a checkout, or pinned to a tag:
+
+```sh
+./bootstrap.sh                                            # this tree
+./bootstrap.sh --version v0.1.0                            # that release
+./install.sh --version v0.1.0                              # just install.sh
+cargo build --release && ./install.sh --prefix ~/.local    # a build you made
+```
 
 Then the hook for your shell, and a new terminal:
 

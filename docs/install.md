@@ -7,10 +7,21 @@ reads `/etc/os-release`, installs the packages that are missing, and hands over
 to `install.sh`.
 
 ```sh
+curl -fsSL https://raw.githubusercontent.com/YoannDev90/undo-rs/main/bootstrap.sh | sh
+```
+
+That is the whole install on a machine with nothing on it: it resolves the
+latest release, installs the packages the download needs, and hands over to
+`install.sh`. In a checkout, the same script installs the tree instead:
+
+```sh
 ./bootstrap.sh                    # this tree: build it, install into ~/.local
 ./bootstrap.sh --version v0.1.0   # a published release; no Rust, no build
+./bootstrap.sh --version latest    # the newest release there is
 ./bootstrap.sh --prefix /usr/local
 ./bootstrap.sh --deps-only        # the packages, then stop
+./bootstrap.sh --no-deps          # the packages are already there (Nix, an
+                                  # immutable image, a policy that says no)
 ./bootstrap.sh --dry-run          # print every command, run none
 ```
 
@@ -52,16 +63,25 @@ workspace names `rust-version = "1.85"`, so even the distribution package fails
 with "requires rustc 1.85" instead of on the first piece of syntax it has never
 seen.
 
-Piped from `curl` there is no tree next to the script, so that form fetches
-`install.sh` from the same tag:
+Piped from `curl` there is no tree next to the script, so with no `--version`
+the default there is the latest release, and `install.sh` comes from the same
+tag. The tag itself is whatever `github.com/<repo>/releases/latest` redirects
+to -- the last segment of the effective URL, so there is no JSON to parse and
+nothing that starts failing when the API rate-limits. No releases at all is an
+error that says so, and suggests `--version <tag>`.
+
+Pinning is what a script should do, and it never asks for `/latest`:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/YoannDev90/undo-rs/main/bootstrap.sh \
     | sh -s -- --version v0.1.0
 ```
 
-It needs the tag: without a source tree and without `--version` there is
-nothing to build, and the script says so.
+`--prefix DIR` (or `PREFIX=DIR`) installs somewhere else, and four variables
+point the whole thing at a mirror or at a local directory, which is also how
+the test runs it: `UNDO_REPO`, `UNDO_LATEST_URL`, `UNDO_RAW_BASE` (the tag's
+directory, where `install.sh` is fetched from) and `UNDO_RELEASE_BASE` (the
+prefix under which `<tag>/` holds the tarball).
 
 `tests/bootstrap.sh` is the test of all this: a dry run per manager, with the
 exact command checked as a string, then `--deps-only` in Alpine and Debian

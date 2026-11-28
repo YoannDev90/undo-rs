@@ -123,8 +123,9 @@ fi
 
 echo '== piped, with no tree next to it =='
 
-# `curl ... | sh` leaves $0 as `sh`, so there is no install.sh to call: the
-# script has to fetch the one from the same tag instead.
+# `curl ... | sh` leaves $0 as `sh`, so there is no install.sh to call and no
+# tree to build: the script has to resolve the latest tag and take install.sh
+# from it.
 out=$(
     cd /tmp || exit 1
     sh -c "cat '$bs' | sh -s -- --dry-run --pm apt --version v0.1.0" 2>&1
@@ -133,13 +134,172 @@ case $out in
 *would\ fetch*install.sh*) ok 'a piped run fetches install.sh from the tag' ;;
 *) no "a piped run should fetch install.sh; got: $(printf '%s' "$out" | tr '\n' '|')" ;;
 esac
-if out=$(cd /tmp && sh -c "cat '$bs' | sh -s -- --dry-run --pm apt" 2>&1); then
-    no 'a piped run without --version should say there is no source tree'
+out=$(
+    cd /tmp || exit 1
+    sh -c "cat '$bs' | sh -s -- --dry-run --pm apt" 2>&1
+)
+case $out in
+*would\ resolve*latest*) ok 'a piped run with no --version goes for the latest release' ;;
+*) no "a piped run with no --version should resolve latest; got: $(printf '%s' "$out" | tr '\n' '|')" ;;
+esac
+case $out in
+*Cargo.toml* | *cargo*) no 'a piped run must not try to build a tree that is not there' ;;
+*) ok 'a piped run does not look for a source tree' ;;
+esac
+
+echo '== the one curl line, end to end =='
+
+# The whole thing against a stand-in for GitHub: /latest redirects the way the
+# real one does, the tag serves install.sh, and the release serves a tarball
+# staged here. Local, so the flow is tested without a network -- and the log
+# of what was asked proves nothing was read from disk instead.
+if ! command -v python3 >/dev/null 2>&1; then
+    skip 'python3 is needed for the stand-in server, so the curl path is skipped'
+elif [ "$(uname -m)" != x86_64 ] || ! ldd --version 2>&1 | grep -qi 'glibc\|gnu libc'; then
+    skip 'the curl path serves a tarball for x86_64 gnu, and this host is neither'
+elif [ ! -x "$here/target/release/undo" ]; then
+    skip 'no build in target/release, so there is no tarball to serve'
 else
-    case $out in
-    *'no source tree'*) ok 'a piped run without --version says why it cannot build' ;;
-    *) no "a piped run without --version should name the missing tree; got: $out" ;;
-    esac
+    net=$work/net
+    ver=$("$here/target/release/undo" --version | sed 's/^undo //')
+    mkdir -p "$net/tag/v$ver" "$net/dl"
+    cp "$here/install.sh" "$net/tag/v$ver/install.sh"
+    if sh "$here/packaging/dist.sh" x86_64-unknown-linux-gnu --out "$net/dl/v$ver" \
+        --bin "$here/target/release/undo" \
+        --lib "$here/target/release/libundo.so" >/dev/null 2>&1; then
+        ok 'a release is staged: install.sh under the tag, the tarball under it'
+    else
+        no 'dist.sh could not stage the tarball for the curl path'
+    fi
+
+    cat >"$work/serve.py" <<'PY'
+import http.server, os, sys
+
+base, tag, log = sys.argv[1], sys.argv[2], sys.argv[3]
+
+
+class H(http.server.BaseHTTPRequestHandler):
+    protocol_version = 'HTTP/1.1'
+
+    def log_message(self, *a):
+        pass
+
+    def reply(self, code, body=b'', headers=()):
+        self.send_response(code)
+        for k, v in headers:
+            self.send_header(k, v)
+        self.send_header('Content-Length', str(len(body)))
+        self.end_headers()
+        if self.command != 'HEAD':
+            self.wfile.write(body)
+
+    def do_HEAD(self):
+        self.do_GET()
+
+    def do_GET(self):
+        path = self.path.split('?')[0]
+        with open(log, 'a') as f:
+            f.write(path + '\n')
+        if path == '/latest':
+            self.reply(302, headers=[('Location', '/tag/' + tag)])
+            return
+        if path == '/nolatest':
+            self.reply(404, b'no releases')
+            return
+        f = os.path.join(base, path.lstrip('/'))
+        if os.path.isfile(f):
+            self.reply(200, open(f, 'rb').read())
+        else:
+            self.reply(404, b'not found')
+
+
+srv = http.server.HTTPServer(('127.0.0.1', 0), H)
+with open(log + '.port', 'w') as f:
+    f.write(str(srv.server_address[1]))
+srv.serve_forever()
+PY
+    req=$work/req.log
+    : >"$req"
+    python3 "$work/serve.py" "$net" "v$ver" "$req" &
+    server=$!
+    for _ in $(seq 1 100); do
+        [ -s "$req.port" ] && break
+        sleep 0.1
+    done
+    port=$(cat "$req.port" 2>/dev/null || true)
+    if [ -z "$port" ]; then
+        no 'the stand-in server did not start'
+    else
+        prefix=$work/prefix
+        out=$(
+            cd "$work" || exit 1
+            PREFIX="$prefix" \
+                UNDO_LATEST_URL="http://127.0.0.1:$port/latest" \
+                UNDO_RAW_BASE="http://127.0.0.1:$port/tag/v$ver" \
+                UNDO_RELEASE_BASE="http://127.0.0.1:$port/dl" \
+                sh -c "cat '$bs' | sh -s -- --no-deps" 2>&1
+        )
+        rc=$?
+        if [ "$rc" = 0 ]; then
+            ok 'curl ... | sh installs with no argument at all'
+        else
+            no "curl ... | sh failed (rc=$rc): $(printf '%s' "$out" | tail -6 | tr '\n' '|')"
+        fi
+        case $out in
+        *"latest release is v$ver"*) ok "the latest tag was resolved from the redirect" ;;
+        *) no "the redirect was not followed: $(printf '%s' "$out" | tail -3 | tr '\n' '|')" ;;
+        esac
+        if got=$("$prefix/bin/undo" --version 2>/dev/null) && [ "$got" = "undo $ver" ]; then
+            ok "the installed binary reports undo $ver"
+        else
+            no "the installed binary does not run: ${got:-no output}"
+        fi
+        [ -r "$prefix/lib/undo/libundo.so" ] &&
+            ok 'the shim went with it, where the manifest says' ||
+            no 'the shim is not where install.sh puts it'
+        # What the server was asked, in order: the redirect, the script, the
+        # tarball. That is the proof this came over the wire.
+        for path in /latest "/tag/v$ver/install.sh" "undo-$ver-x86_64-unknown-linux-gnu.tar.gz"; do
+            if grep -qF -- "$path" "$req"; then
+                ok "it asked for $path"
+            else
+                no "it never asked for $path"
+            fi
+        done
+
+        # An explicit tag must not touch /latest at all: that is what makes a
+        # pinned install reproducible.
+        : >"$req"
+        out=$(
+            cd "$work" || exit 1
+            PREFIX="$prefix" \
+                UNDO_LATEST_URL="http://127.0.0.1:$port/latest" \
+                UNDO_RAW_BASE="http://127.0.0.1:$port/tag/v$ver" \
+                UNDO_RELEASE_BASE="http://127.0.0.1:$port/dl" \
+                sh -c "cat '$bs' | sh -s -- --no-deps --version v$ver" 2>&1
+        )
+        if [ $? = 0 ] && ! grep -qF /latest "$req"; then
+            ok 'a pinned --version never asks which release is the latest'
+        else
+            no "a pinned --version asked for /latest: $(printf '%s' "$out" | tail -3 | tr '\n' '|')"
+        fi
+
+        # No releases at all is a real state for this repo, and the answer has
+        # to be a sentence, not a stack of curl errors.
+        if out=$(
+            cd "$work" || exit 1
+            PREFIX="$prefix" UNDO_LATEST_URL="http://127.0.0.1:$port/nolatest" \
+                sh -c "cat '$bs' | sh -s -- --no-deps" 2>&1
+        ); then
+            no 'a repo with no releases should be an error'
+        else
+            case $out in
+            *'pass --version'*) ok 'with no release to find, it says to pass --version' ;;
+            *) no "the no-release error should mention --version; got: $(printf '%s' "$out" | tail -3 | tr '\n' '|')" ;;
+            esac
+        fi
+        kill "$server" 2>/dev/null || true
+    fi
 fi
 
 # ------------------------------------------------------------- for real
