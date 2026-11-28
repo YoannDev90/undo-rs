@@ -61,7 +61,7 @@ flags:
   -n, --dry-run   show what would happen without doing it
   -y, --yes       skip the confirmation prompt
       --force     overwrite files that changed after the session
-      --json      machine-readable output (list, log, show)
+      --json      machine-readable output (list, log, show, diff, run, ...)
   -V, --version   print version
 ";
 
