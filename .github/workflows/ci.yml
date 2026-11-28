@@ -58,7 +58,8 @@ jobs:
 
       - name: Differential against the C shim
         run: |
-          sh tests/differential.sh > /tmp/diff.log 2>&1 || { cat /tmp/diff.log; exit 1; }
+          UNDO_C_SHIM=/tmp/undo-c/shim/undo_shim.c \
+            sh tests/differential.sh > /tmp/diff.log 2>&1 || { cat /tmp/diff.log; exit 1; }
           cat /tmp/diff.log
           if grep -q '^skip' /tmp/diff.log; then
             echo "::error::the differential test skipped; it must run here"
