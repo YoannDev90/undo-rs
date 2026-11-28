@@ -92,6 +92,18 @@ Everything in `crates/undo-shim` runs inside someone else's libc call:
   `(dev, ino)` and counts blobs, so a shared copy is charged once and a
   removal frees only the inodes nothing else references. `dir_size` dedupes
   within one session for the same reason; keep both inode-aware.
+- `install.sh` owns the install: it copies the files and writes
+  `share/undo/install-manifest`, then `undo uninstall` removes exactly what
+  the manifest lists and prunes the directories it emptied. Add a new
+  installed file to *both* halves, or it becomes a file uninstall cannot
+  remove. Any path derived from `current_exe()` must be canonicalized before
+  it is used to walk up to a prefix: `bin/../share` silently defeats an
+  equality check and the pruning then climbs past the prefix.
+- Completions live in `completions/` (bash, zsh, fish) and are installed to
+  the prefix's completion directories. `tests/e2e.sh` exercises the bash one
+  by sourcing it and calling `_undo` with `COMP_WORDS`/`COMP_CWORD` set; zsh
+  and fish are not installed on the runner, so they are kept simple on
+  purpose.
 - MCP: `undo_run` streams the child's output as
   `notifications/progress` when the client sends a `progressToken`, and a
   mutating tool call emits `notifications/resources/updated` for whatever

@@ -49,6 +49,9 @@ usage:
   undo gc                 prune old, empty, and oversized sessions
   undo purge              delete all stored sessions and backups
   undo doctor             check the install and run a live self-test
+  undo uninstall [--purge]
+                          remove the files install.sh installed, and with
+                          --purge also every stored session
   undo mcp                serve MCP tools on stdin/stdout (for agents)
 
 flags:
@@ -70,15 +73,14 @@ fn main() -> ExitCode {
     }
 
     let mut opts = Options::default();
-    let (mut yes, mut interactive, mut json) = (false, false, false);
+    let (mut yes, mut interactive, mut json, mut purge) = (false, false, false, false);
     let mut args: Vec<String> = Vec::new();
     for a in &argv {
         match a.as_str() {
             "-n" | "--dry-run" => opts.dry_run = true,
             "-y" | "--yes" => yes = true,
             "--force" => opts.force = true,
-            // accepted for parity with the original; only `uninstall` used it
-            "--purge" => {}
+            "--purge" => purge = true,
             "-i" | "--interactive" => interactive = true,
             "--json" => json = true,
             "-V" | "--version" => {
@@ -130,6 +132,7 @@ fn main() -> ExitCode {
         "gc" => cmd_gc(args.get(1).map(String::as_str) == Some("--auto"), json),
         "purge" => cmd_purge(yes, opts.force),
         "doctor" => cmd_doctor(json),
+        "uninstall" => cmd_uninstall(yes, purge, opts.dry_run),
         "mcp" => mcp::serve(),
         "apply" => match args.get(1) {
             Some(id) => match sess::get(id) {
@@ -1086,7 +1089,12 @@ pub(crate) fn find_shim() -> Option<PathBuf> {
     }
     candidates.push(PathBuf::from("/usr/local/lib/undo/libundo.so"));
     candidates.push(PathBuf::from("/usr/lib/undo/libundo.so"));
-    candidates.into_iter().find(|p| p.exists())
+    // Canonical, so `bin/../lib/undo/libundo.so` is reported as the file it
+    // is rather than the path we guessed.
+    candidates
+        .into_iter()
+        .find(|p| p.exists())
+        .map(|p| fs::canonicalize(&p).unwrap_or(p))
 }
 
 /// The shim first, then whatever else was preloaded. Any libundo.so already
@@ -1315,6 +1323,155 @@ fn cmd_run(args: &[String]) -> i32 {
 }
 
 // -------------------------------------------------------------- doctor
+
+fn manifest_path() -> Option<PathBuf> {
+    if let Some(p) = env::var_os("UNDO_MANIFEST") {
+        if !p.is_empty() {
+            return Some(PathBuf::from(p));
+        }
+    }
+    let mut candidates = Vec::new();
+    if let Ok(exe) = env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join("../share/undo/install-manifest"));
+        }
+    }
+    if let Some(home) = env::var_os("HOME") {
+        candidates.push(PathBuf::from(home).join(".local/share/undo/install-manifest"));
+    }
+    candidates.push(PathBuf::from("/usr/local/share/undo/install-manifest"));
+    candidates.push(PathBuf::from("/usr/share/undo/install-manifest"));
+    // Canonical, because the prefix is derived from it by walking up: a
+    // `bin/../share` in the path would make the empty-directory pruning
+    // climb past the prefix and eat unrelated empty directories.
+    candidates
+        .into_iter()
+        .find(|p| p.is_file())
+        .map(|p| fs::canonicalize(&p).unwrap_or(p))
+}
+
+/// Removes what `install.sh` wrote, and only that: the manifest it leaves
+/// behind is the list. Sessions live in the data directory, so they survive
+/// unless `--purge` says otherwise.
+fn cmd_uninstall(yes: bool, purge: bool, dry_run: bool) -> i32 {
+    let Some(manifest) = manifest_path() else {
+        eprintln!(
+            "undo: no install manifest found, so undo was not installed by install.sh\n\
+             if you put the binary and libundo.so there yourself, remove those two files by hand"
+        );
+        return 1;
+    };
+    let body = match fs::read_to_string(&manifest) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("undo: {e}");
+            return 1;
+        }
+    };
+    let files: Vec<PathBuf> = body
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .map(PathBuf::from)
+        .filter(|p| p.exists() || p.is_symlink())
+        .collect();
+    let store = sess::data_dir();
+
+    if files.is_empty() && !purge {
+        println!("nothing left to remove (already uninstalled?)");
+        return 0;
+    }
+    println!("uninstall would remove {}:", plural_files(files.len()));
+    for f in &files {
+        println!("  {}", f.display());
+    }
+    if purge {
+        println!("and purge every session in {}:", store.display());
+    }
+    if dry_run {
+        println!("\n(dry run, nothing removed)");
+        return 0;
+    }
+    if !yes
+        && !confirm(&format!(
+            "remove {}? [y/N] ",
+            if purge {
+                "those files and every stored session".to_string()
+            } else {
+                plural_files(files.len())
+            }
+        ))
+    {
+        println!("aborted");
+        return 0;
+    }
+
+    let mut removed = 0;
+    let mut failed = 0;
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    for f in &files {
+        if let Some(dir) = f.parent() {
+            dirs.push(fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf()));
+        }
+        match fs::remove_file(f) {
+            Ok(()) => removed += 1,
+            Err(e) => {
+                eprintln!("undo: {}: {e}", f.display());
+                failed += 1;
+            }
+        }
+    }
+    // The manifest goes last: until it is gone, a second run is a no-op
+    // instead of a complaint about files that are already missing.
+    match fs::remove_file(&manifest) {
+        Ok(()) => removed += 1,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => {
+            eprintln!("undo: {}: {e}", manifest.display());
+            failed += 1;
+        }
+    }
+    // Empty directories go too, but never above the prefix: a share/fish
+    // that holds other completions stays because remove_dir refuses.
+    let prefix = manifest
+        .parent()
+        .and_then(Path::parent)
+        .and_then(Path::parent);
+    dirs.sort_by_key(|d| std::cmp::Reverse(d.components().count()));
+    dirs.dedup();
+    if let Some(prefix) = prefix {
+        for d in &dirs {
+            let mut cur = d.as_path();
+            while cur != prefix && cur.starts_with(prefix) && fs::remove_dir(cur).is_ok() {
+                match cur.parent() {
+                    Some(parent) => cur = parent,
+                    None => break,
+                }
+            }
+        }
+    }
+    println!("removed {}", plural_files(removed));
+
+    if purge {
+        let code = cmd_purge(true, true);
+        if code != 0 {
+            return code;
+        }
+    } else if store.exists() {
+        println!(
+            "your sessions in {} were left alone (undo purge removes them)",
+            store.display()
+        );
+    }
+    if failed > 0 {
+        return 1;
+    }
+    0
+}
+
+fn plural_files(n: usize) -> String {
+    format!("{n} file{}", if n == 1 { "" } else { "s" })
+}
 
 fn cmd_doctor(json: bool) -> i32 {
     let mut checks: Vec<(&'static str, String)> = Vec::new();

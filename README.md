@@ -55,6 +55,7 @@ what the original writes.
 
 `undo`, `undo redo`, `undo list`, `undo log`, `undo show`, `undo diff`,
 `undo apply`, `undo run`, `undo shell`, `undo gc`, `undo purge`, `undo pin`, `undo unpin`,
+`undo uninstall`,
 `undo undo <N>`, `undo checkpoint`, `undo checkpoints`, `undo restore`,
 `undo uncheckpoint`, `undo doctor`, `undo mcp` and `undo -i` are
 implemented, with `-n/--dry-run`, `-y/--yes`, `--force` and `--json`.
@@ -74,9 +75,10 @@ the same bytes are stored once however many sessions saved them, and the
 size accounting counts a shared inode once — `undo list`, `undo log` and
 the `gc` cap all report what the store really occupies, blobs included.
 
-Not ported (yet): `upgrade`, `uninstall`, the install script, completions,
-packaging, and the website. None of them are interesting for a port; see
-[Extending](#extending).
+Ported since: `install.sh`, `uninstall` and the bash/zsh/fish completions.
+Not ported (yet): `upgrade` (it needs releases to upgrade from, and there
+are none), packaging (deb/rpm/homebrew), and the website. None of them are
+interesting for a port; see [Extending](#extending).
 
 ## Why Rust
 
@@ -264,8 +266,19 @@ cargo build --release          # target/release/{undo,libundo.so}
 cargo test                     # unit tests
 make test                      # unit tests + tests/e2e.sh against a temp store
 make e2e                       # the end-to-end suite against the release build
-make install PREFIX=$HOME/.local
+./install.sh --prefix ~/.local # binary, shim, hooks, completions, manifest
+undo uninstall                 # remove exactly what install.sh wrote
 ```
+
+`install.sh` builds the release profile unless `--no-build` (with `--bin`
+and `--lib` it installs what you point it at), copies the binary, the shim,
+the three hooks and the bash/zsh/fish completions into the prefix, and
+writes `share/undo/install-manifest`, the list of absolute paths it
+installed. `undo uninstall` reads that manifest, so it removes those files
+and nothing else, prunes the directories it emptied but never above the
+prefix, and stops there: your sessions are your data, so `--purge` is what
+deletes them. `make install PREFIX=…` and `make uninstall` call the same
+path.
 
 `tests/e2e.sh` arms the shim exactly as the hooks do and checks real
 deletions, `rm -rf` of a tree, `>` truncation, `mv` over an existing file,
@@ -285,7 +298,15 @@ covers ACLs on `mkdir`/`rmdir` (restored through undo and redo) and a
 sparse again. The content store has its own block: identical files stored
 once and shared, the content hash as the blob name, a restore that
 materialises a private copy, metadata that differs not being deduplicated,
-and `purge` emptying `blobs/`.
+and `purge` emptying `blobs/`. Sparse files now go through the store: a
+1 MiB file with a 4 KiB extent is stored as one 4 KiB blob, the blob name
+carries a `.s` suffix, and undo hands back a file with the same holes; a
+dense twin of the same bytes gets its own blob. Ownership is checked too: a
+copy that cannot `fchown` records the ids in a `.meta` sidecar and undo
+applies them or says it could not. Two hardlinks of one inode are charged
+once by `gc`, and a checkpoint made with `--ttl` is dropped by `gc` when it
+runs out. `install.sh`/`undo uninstall` and the completions have their own
+block, including the bash completion answering `undo res` with `restore`.
 
 Then add the hook for your shell and open a new terminal:
 

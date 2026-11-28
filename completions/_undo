@@ -1,0 +1,65 @@
+#compdef undo
+# zsh completion for undo: subcommands, their flags, and the ids that exist.
+
+_undo_ids() {
+    local -a ids
+    ids=(${(f)"$(undo list 2>/dev/null | awk 'NF { print $1 }')"})
+    _describe -t sessions 'session' ids
+}
+
+_undo_checkpoint_names() {
+    local -a names
+    names=(${(f)"$(undo checkpoints 2>/dev/null | awk 'NF && $1 != "no" { print $1 }')"})
+    _describe -t checkpoints 'checkpoint' names
+}
+
+_undo() {
+    local -a subs flags
+    subs=(
+        'undo:revert the most recent command that changed files'
+        'redo:re-apply an undone session'
+        'list:list recent sessions'
+        'log:list recent commands'
+        'show:show what a session changed'
+        'diff:show what a session changed, with content diffs'
+        'apply:revert a specific session'
+        'run:run one command with the shim armed'
+        'shell:a capture-armed shell'
+        'gc:prune old, empty and oversized sessions'
+        'purge:delete all stored sessions and backups'
+        'pin:keep a session out of gc'
+        'unpin:release it again'
+        'checkpoint:name the state before a session'
+        'checkpoints:list named checkpoints'
+        'uncheckpoint:forget a checkpoint'
+        'restore:go back to a checkpoint'
+        'doctor:check the install and run a live self-test'
+        'mcp:serve MCP tools on stdin/stdout'
+        'uninstall:remove the files install.sh put there'
+    )
+    flags=(
+        '(-n --dry-run)'{-n,--dry-run}'[show what would happen without doing it]'
+        '(-y --yes)'{-y,--yes}'[skip the confirmation prompt]'
+        '--force[overwrite files that changed after the session]'
+        '--json[machine-readable output]'
+        '(-h --help)'{-h,--help}'[print usage]'
+        '(-V --version)'{-V,--version}'[print version]'
+    )
+
+    _arguments -C \
+        '1: :->sub' \
+        '*:: :->args'
+
+    case $state in
+    sub) _describe -t commands 'undo' subs ;;
+    args)
+        case $words[1] in
+        show | diff | apply | redo | pin | unpin | undo) _undo_ids ;;
+        restore | uncheckpoint) _undo_checkpoint_names ;;
+        esac
+        _arguments $flags
+        ;;
+    esac
+}
+
+_undo "$@"

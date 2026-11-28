@@ -715,6 +715,43 @@ run "$c" 'truncate -s 3M dense.bin'
 [[ $(find "$UNDO_DATA_DIR/blobs" -type f | wc -l) -eq 2 ]] && ok "a dense twin does not share a sparse blob" || no "a dense twin does not share a sparse blob"
 export UNDO_DATA_DIR=$old_store
 
+echo "== install and uninstall =="
+old_store=$UNDO_DATA_DIR
+export UNDO_DATA_DIR=$work/install-store
+c=$(fresh)
+printf 'gone\n' >"$c/i1.txt"
+run "$c" 'rm i1.txt'
+p=$work/prefix
+"$here/install.sh" --prefix "$p" --no-build --bin "$bin" --lib "$lib" >/dev/null 2>&1 \
+    && ok "install.sh installs" || no "install.sh installs"
+[[ -x $p/bin/undo && -r $p/lib/undo/libundo.so && -r $p/share/undo/undo.bash ]] \
+    && ok "binary, shim and hooks land in the prefix" || no "binary, shim and hooks land in the prefix"
+[[ -r $p/share/bash-completion/completions/undo && -r $p/share/fish/vendor_completions.d/undo.fish ]] \
+    && ok "completions land in the prefix" || no "completions land in the prefix"
+"$p/bin/undo" --version >/dev/null 2>&1 && ok "the installed binary runs" || no "the installed binary runs"
+env -u UNDO_LIB "$p/bin/undo" doctor 2>/dev/null | grep -q "shim $p/lib/undo/libundo.so" \
+    && ok "it finds the shim next to itself" || no "it finds the shim next to itself"
+"$p/bin/undo" uninstall -n 2>/dev/null | grep -q "would remove" \
+    && ok "uninstall --dry-run lists what it would remove" || no "uninstall --dry-run lists what it would remove"
+[[ -x $p/bin/undo ]] && ok "and removes nothing" || no "and removes nothing"
+"$p/bin/undo" uninstall -y >/dev/null 2>&1 && ok "uninstall runs" || no "uninstall runs"
+[[ -z $(find "$p" -type f 2>/dev/null) ]] && ok "every installed file is gone" || no "every installed file is gone"
+[[ -d $UNDO_DATA_DIR/sessions ]] && ok "the session store survives an uninstall" || no "the session store survives an uninstall"
+export UNDO_DATA_DIR=$old_store
+
+echo "== bash completion =="
+if bash "$here/completions/undo.bash" >/dev/null 2>&1; then
+    ok "the completion file sources cleanly"
+else
+    no "the completion file sources cleanly"
+fi
+reply=$(bash -c 'source "$1/completions/undo.bash"; COMP_WORDS=(undo res); COMP_CWORD=1; _undo; printf "%s" "${COMPREPLY[@]}"' _ "$here")
+[[ $reply == restore ]] && ok "it completes a subcommand (undo res -> $reply)" || no "it completes a subcommand (got $reply)"
+reply=$(bash -c 'source "$1/completions/undo.bash"; COMP_WORDS=(undo gc --); COMP_CWORD=2; _undo; printf "%s " "${COMPREPLY[@]}"' _ "$here")
+[[ $reply == *--auto* ]] && ok "and a flag of a subcommand" || no "and a flag of a subcommand (got $reply)"
+reply=$(bash -c 'source "$1/completions/undo.bash"; COMP_WORDS=(undo checkpoint --t); COMP_CWORD=2; _undo; printf "%s" "${COMPREPLY[@]}"' _ "$here")
+[[ $reply == --ttl ]] && ok "and a checkpoint ttl" || no "and a checkpoint ttl (got $reply)"
+
 echo "== shell =="
 old_store=$UNDO_DATA_DIR
 export UNDO_DATA_DIR=$work/shell-store
