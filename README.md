@@ -43,6 +43,7 @@ Working, and tested against real filesystem operations:
 | `fallocate(COLLAPSE_RANGE, INSERT_RANGE)` | copy or reflink | restored |
 | `mkdir`, `mkdirat` | path, inherited ACLs and an explicit mode | removed |
 | `symlink`, `symlinkat`, `link`, `linkat` | path recorded | removed |
+| `mkfifo`, `mkfifoat`, `mknod`, `mknodat`, `bind` on a unix socket | path, file type, mode, rdev | removed, or made again |
 | `chmod`, `fchmod`, `fchmodat` | old mode | mode restored |
 | `chown`, `lchown`, `fchown`, `fchownat` | old uid:gid | owner restored, with a note when it needs root |
 | `utimensat`, `utimes`, `utime`, `futimens` | old and new atime/mtime | times restored |
@@ -255,10 +256,11 @@ rather than refusing.
 
 `LD_PRELOAD` only reaches dynamically linked programs that go through libc.
 Not covered: static binaries and raw-syscall programs (Go binaries), `sudo`
-and setuid programs, writes through a descriptor opened before the session,
-and `mmap` writes. And anything run outside the hooked shell is
-not captured at all (use `undo run` there). This is a safety net, not a
-backup.
+and setuid programs, and writes that go through a descriptor opened before
+the session -- a file is captured when it is opened, so a write, a `pwrite`
+or an `mmap` made later through a descriptor the session never saw has
+nothing behind it. And anything run outside the hooked shell is not captured
+at all (use `undo run` there). This is a safety net, not a backup.
 
 Same platform support as the original: Linux, glibc or musl, amd64 and arm64.
 macOS is out because SIP strips injection into system binaries.

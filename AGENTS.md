@@ -121,5 +121,11 @@ Everything in `crates/undo-shim` runs inside someone else's libc call:
   only the cleared window; `COLLAPSE_RANGE`/`INSERT_RANGE` still take a
   whole `mod`. A `range` is skipped when a full copy of the file is already
   in the session, because that copy's swap restores the window anyway, and
-  `range` is the one op the C original never wrote (its journal reader
-  cannot read ours, and ours never has to read its `range`).
+  `range` and `node` are the ops the C original never wrote (its journal
+  reader cannot read ours, and ours never has to read theirs).
+- `mkfifo`/`mknod`/`bind` are hooked directly because glibc's `mkfifo` calls
+  an internal alias of `mknod`, not the exported one: interposing `mknod`
+  alone catches neither `mkfifo` nor `os.mkfifo`. A `node` entry is written
+  only after the call succeeded, so the path was necessarily new, and undo is
+  a plain unlink; redo is `mknod` with the recorded type plus a chmod, since
+  the umask may differ by then.

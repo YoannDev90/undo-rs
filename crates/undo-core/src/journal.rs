@@ -25,6 +25,8 @@ pub enum Op {
     /// path, offset, len, old size, fallocate mode, backup|- -> put the range
     /// back, or punch it again on redo
     Range,
+    /// path, kind (r/p/s/c/b), mode, rdev -> unlink it, or make it again
+    Node,
     /// old, new, backup|- -> rename back, restore the clobbered target
     Rename,
     /// a, b -> swap back
@@ -55,6 +57,7 @@ impl Op {
             Op::Rmlink => "rmlink",
             Op::Mod => "mod",
             Op::Range => "range",
+            Op::Node => "node",
             Op::Rename => "rename",
             Op::Exchange => "exchange",
             Op::Mkdir => "mkdir",
@@ -75,6 +78,7 @@ impl Op {
             b"rmlink" => Op::Rmlink,
             b"mod" => Op::Mod,
             b"range" => Op::Range,
+            b"node" => Op::Node,
             b"rename" => Op::Rename,
             b"exchange" => Op::Exchange,
             b"mkdir" => Op::Mkdir,
@@ -122,6 +126,16 @@ impl Entry {
             Op::Rmlink => format!("deleted   {} (symlink -> {})", f(0), f(1)),
             Op::Mod => format!("modified  {}", f(0)),
             Op::Range => format!("punched   {} ({} bytes at {})", f(0), f(2), f(1)),
+            Op::Node => {
+                let kind = match f(1).as_bytes().first() {
+                    Some(b'r') => "file",
+                    Some(b's') => "socket",
+                    Some(b'c') => "char device",
+                    Some(b'b') => "block device",
+                    _ => "fifo",
+                };
+                format!("created   {} ({} {}, {})", f(0), kind, f(2), f(3))
+            }
             Op::Rename => format!("moved     {} -> {}", f(0), f(1)),
             Op::Exchange => format!("swapped   {} <-> {}", f(0), f(1)),
             Op::Mkdir => format!("created   {}/", f(0)),
@@ -262,6 +276,18 @@ mod tests {
             parsed[0].describe(),
             "punched   /a/big.bin (65536 bytes at 4096)"
         );
+    }
+
+    #[test]
+    fn node_fields_round_trip() {
+        let line = encode_line("node", &[b"/tmp/sock", b"s", b"755", b"0"]);
+        let parsed = parse(&line);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].op, Op::Node);
+        assert_eq!(parsed[0].path(0), Some(Path::new("/tmp/sock")));
+        assert_eq!(parsed[0].text(1), "s");
+        assert_eq!(parsed[0].text(2), "755");
+        assert_eq!(parsed[0].describe(), "created   /tmp/sock (socket 755, 0)");
     }
 
     #[test]

@@ -556,6 +556,21 @@ with open(sys.argv[1], "wb") as h:
     h.write(b"B" * 4096)
 PY
 }
+echo "== special files =="
+c=$(fresh)
+run "$c" 'umask 022; mkfifo pipe.here; mknod node.here p; python3 -c "import socket; socket.socket(socket.AF_UNIX).bind(\"sock.here\")"'
+[[ -p $c/pipe.here && -p $c/node.here && -S $c/sock.here ]] &&
+    ok "mkfifo, mknod and a bound socket leave their nodes" ||
+    no "mkfifo, mknod and a bound socket leave their nodes"
+undo "$c"
+[[ ! -e $c/pipe.here && ! -e $c/node.here && ! -e $c/sock.here ]] &&
+    ok "undo removes the fifos and the socket" || no "undo removes the fifos and the socket"
+redo "$c"
+[[ -p $c/pipe.here && -p $c/node.here && -S $c/sock.here ]] &&
+    ok "redo makes the fifos and the socket again" || no "redo makes the fifos and the socket again"
+[[ $(stat -c %a "$c/pipe.here") == 644 && $(stat -c %a "$c/sock.here") == 755 ]] &&
+    ok "with the mode they were created with" || no "with the mode they were created with"
+
 cat >"$work/punch.py" <<'PY'
 import ctypes, os
 libc = ctypes.CDLL("libc.so.6", use_errno=True)

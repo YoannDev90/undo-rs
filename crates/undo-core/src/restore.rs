@@ -301,8 +301,32 @@ fn slot(s: &Session, i: usize) -> PathBuf {
     s.dir.join("data").join(format!("undo-{i}"))
 }
 
-// ------------------------------------------------------- fallocate ranges
+/// Recreates a fifo, a socket or a device node for a redo. `mknod` takes the
+/// file type in its mode and needs no privilege except for devices, and the
+/// mode is set again afterwards because the umask may have changed since.
+fn make_node(path: &Path, kind: u8, mode: u32, rdev: u64) -> io::Result<()> {
+    let extra: libc::mode_t = match kind {
+        b'r' => libc::S_IFREG,
+        b's' => libc::S_IFSOCK,
+        b'c' => libc::S_IFCHR,
+        b'b' => libc::S_IFBLK,
+        _ => libc::S_IFIFO,
+    };
+    let c = cpath(path)?;
+    let rc = unsafe {
+        libc::mknod(
+            c.as_ptr(),
+            extra | mode as libc::mode_t,
+            rdev as libc::dev_t,
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    fs::set_permissions(path, fs::Permissions::from_mode(mode & 0o7777))
+}
 
+// ------------------------------------------------------- fallocate ranges
 fn fallocate(fd: RawFd, mode: i32, off: u64, len: u64) -> io::Result<()> {
     let rc = unsafe { libc::fallocate(fd, mode, off as libc::off_t, len as libc::off_t) };
     if rc == 0 {
@@ -683,6 +707,28 @@ fn apply_one(
                 }
                 act!();
                 replay_range(p(0), off, len, mode)?;
+            }
+        }
+
+        Op::Node => {
+            let kind = e.field(1).first().copied().unwrap_or(b'p');
+            let mode = parse_mode(e.field(2));
+            let rdev = e.text(3).parse::<u64>().ok();
+            let (Some(mode), Some(rdev)) = (mode, rdev) else {
+                skip!("unreadable node entry");
+            };
+            if undo {
+                if !exists(p(0)) {
+                    nothing!();
+                }
+                act!();
+                fs::remove_file(p(0))?;
+            } else {
+                if exists(p(0)) {
+                    nothing!();
+                }
+                act!();
+                make_node(p(0), kind, mode, rdev)?;
             }
         }
 

@@ -20,7 +20,7 @@ mod store;
 mod sys;
 
 use core::ffi::{c_char, c_int, c_void};
-use libc::{mode_t, off_t};
+use libc::{dev_t, mode_t, off_t};
 
 use store::{XKind, ignored, jwrite, mod_seen, save_file, save_range, save_xattr};
 use sys::{AT_FDCWD, PMAX, Reentry, abs_path, armed, cbytes, errno, fd_path, fmt_octal};
@@ -385,7 +385,178 @@ fn journal_created(dirfd: c_int, path: *const c_char) {
     }
 }
 
-// ------------------------------------------------------ directory ACLs
+// ------------------------------------------------- special files
+
+/// A fifo, a socket or a device node has no content to copy and no `open` to
+/// hang a backup on, so the journal keeps what it takes to make one again:
+/// the path, the file type and the mode. `mknod` is allowed unprivileged for
+/// everything but character and block devices.
+fn node_kind(mode: u32) -> Option<(u8, u32)> {
+    let bit = match mode & libc::S_IFMT as u32 {
+        m if m == libc::S_IFIFO as u32 => b'p',
+        m if m == libc::S_IFSOCK as u32 => b's',
+        m if m == libc::S_IFCHR as u32 => b'c',
+        m if m == libc::S_IFBLK as u32 => b'b',
+        m if m == libc::S_IFREG as u32 => b'r',
+        _ => return None,
+    };
+    Some((bit, mode & 0o7777))
+}
+
+fn journal_node_abs(abs: &[u8; PMAX], rdev: u64) {
+    let Some(st) = lstat(abs) else { return };
+    if ignored(cbytes(abs)) {
+        return;
+    }
+    let Some((kind, mode)) = node_kind(st.st_mode as u32) else {
+        return;
+    };
+    let mut oct = [0u8; 8];
+    let n = fmt_octal(mode, &mut oct);
+    let mut dev = [0u8; 24];
+    let d = sys::fmt_u64(rdev, &mut dev);
+    jwrite(b"node", &[cbytes(abs), &[kind], &oct[..n], &dev[..d]]);
+}
+
+fn journal_node(dirfd: c_int, path: *const c_char, rdev: u64) {
+    let mut abs = [0u8; PMAX];
+    if abs_path(dirfd, path, &mut abs).is_some() {
+        journal_node_abs(&abs, rdev);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mkfifo(path: *const c_char, mode: mode_t) -> c_int {
+    let real = real!(
+        b"mkfifo\0",
+        unsafe extern "C" fn(*const c_char, mode_t) -> c_int
+    );
+    if !armed() {
+        return real(path, mode);
+    }
+    let _g = match Reentry::acquire() {
+        Some(g) => g,
+        None => return real(path, mode),
+    };
+    let rc = real(path, mode);
+    if rc == 0 {
+        journal_node(AT_FDCWD, path, 0);
+    }
+    rc
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mkfifoat(dirfd: c_int, path: *const c_char, mode: mode_t) -> c_int {
+    let real = real!(
+        b"mkfifoat\0",
+        unsafe extern "C" fn(c_int, *const c_char, mode_t) -> c_int
+    );
+    if !armed() {
+        return real(dirfd, path, mode);
+    }
+    let _g = match Reentry::acquire() {
+        Some(g) => g,
+        None => return real(dirfd, path, mode),
+    };
+    let rc = real(dirfd, path, mode);
+    if rc == 0 {
+        journal_node(dirfd, path, 0);
+    }
+    rc
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mknod(path: *const c_char, mode: mode_t, dev: dev_t) -> c_int {
+    let real = real!(
+        b"mknod\0",
+        unsafe extern "C" fn(*const c_char, mode_t, dev_t) -> c_int
+    );
+    if !armed() {
+        return real(path, mode, dev);
+    }
+    let _g = match Reentry::acquire() {
+        Some(g) => g,
+        None => return real(path, mode, dev),
+    };
+    let rc = real(path, mode, dev);
+    if rc == 0 {
+        journal_node(AT_FDCWD, path, dev as u64);
+    }
+    rc
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mknodat(
+    dirfd: c_int,
+    path: *const c_char,
+    mode: mode_t,
+    dev: dev_t,
+) -> c_int {
+    let real = real!(
+        b"mknodat\0",
+        unsafe extern "C" fn(c_int, *const c_char, mode_t, dev_t) -> c_int
+    );
+    if !armed() {
+        return real(dirfd, path, mode, dev);
+    }
+    let _g = match Reentry::acquire() {
+        Some(g) => g,
+        None => return real(dirfd, path, mode, dev),
+    };
+    let rc = real(dirfd, path, mode, dev);
+    if rc == 0 {
+        journal_node(dirfd, path, dev as u64);
+    }
+    rc
+}
+
+/// The path of a unix socket address, if it is a pathname one.
+unsafe fn unix_path(addr: *const libc::sockaddr, len: libc::socklen_t) -> Option<*const c_char> {
+    if addr.is_null() || (len as usize) < core::mem::size_of::<libc::sa_family_t>() {
+        return None;
+    }
+    let family = unsafe { *(addr as *const libc::sa_family_t) };
+    if family != libc::AF_UNIX as libc::sa_family_t {
+        return None;
+    }
+    let un = addr as *const libc::sockaddr_un;
+    let at = unsafe { (*un).sun_path.as_ptr() };
+    // an abstract socket starts with a NUL and leaves nothing on disk
+    if unsafe { *at } == 0 {
+        return None;
+    }
+    Some(at)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn bind(
+    fd: c_int,
+    addr: *const libc::sockaddr,
+    len: libc::socklen_t,
+) -> c_int {
+    let real = real!(
+        b"bind\0",
+        unsafe extern "C" fn(c_int, *const libc::sockaddr, libc::socklen_t) -> c_int
+    );
+    if !armed() {
+        return real(fd, addr, len);
+    }
+    // read the address before the call: binding moves it into the socket
+    let at = unsafe { unix_path(addr, len) };
+    let _g = match Reentry::acquire() {
+        Some(g) => g,
+        None => return real(fd, addr, len),
+    };
+    let rc = real(fd, addr, len);
+    if rc == 0 {
+        if let Some(at) = at {
+            journal_node(AT_FDCWD, at, 0);
+        }
+    }
+    rc
+}
+
+// ------------------------------------------------------- directory ACLs
 
 const ACL_ACCESS: &[u8] = b"system.posix_acl_access";
 const ACL_ACCESS_C: &[u8] = b"system.posix_acl_access\0";
