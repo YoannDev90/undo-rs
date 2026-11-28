@@ -56,6 +56,10 @@ implemented, with `-n/--dry-run`, `-y/--yes`, `--force` and `--json`.
 `undo mcp` serves the same operations to agents over
 [MCP](#mcp-server).
 
+A full undo or redo that is interrupted resumes where it stopped: the next
+run picks up at the change after the one that was in flight, and `gc` leaves
+half-replayed sessions alone.
+
 Not ported (yet): `upgrade`, `uninstall`, the install script, completions,
 packaging, and the website. None of them are interesting for a port; see
 [Extending](#extending).
@@ -192,7 +196,9 @@ through a truncation, which exercises the attribute copy), no-op `chown`,
 exit-code passthrough, `--json`, `log --since/--limit`, `pin` surviving `gc`,
 `undo undo <n>` (including dry-run and a bad count), `doctor`, checkpoints
 and `run --json`, then the MCP handshake, tool listing, a dry-run, a revert,
-an unknown tool, and checkpoint/restore through the server.
+an unknown tool, and checkpoint/restore through the server. It also
+simulates a crash mid-undo and checks that the next `undo` resumes at the
+right change, plus `gc` keeping a session with a progress record.
 
 Then add the hook for your shell and open a new terminal:
 
@@ -265,11 +271,12 @@ degrades to a copy. Hashing content into `blobs/` (with zstd for text) gives
 dedup across commands and files, makes `undo gc` a reference count, and makes
 the cross-device case free. The journal does not change; only `data/` does.
 
-**3. Crash safety.** The journal is append-only and replayed leniently, but a
-crash in the middle of an `undo` leaves the session half-applied with no
-record of how far it got. A per-entry intent record plus an fsync policy
-would let `undo` resume or roll back. This is a small state machine, and it
-is the difference between "usually works" and "always works".
+**3. Crash safety.** A full undo or redo writes `progress` before each
+entry, so an interrupted replay resumes at the next change instead of
+starting over, and `gc` keeps the session until it finishes. What is left is
+the power-loss side: the record is not fsync'd, and the entry that was in
+flight is assumed to have landed rather than verified. Per-op state checks,
+or a recorded hash for `mod` and `exchange`, would close that window.
 
 **4. ACLs and sparse holes.** Ownership, timestamps and xattrs are covered
 now; POSIX ACLs (`system.posix_acl_access`) need a small encoder rather than

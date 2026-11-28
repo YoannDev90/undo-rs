@@ -14,7 +14,7 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use crate::journal::Op;
-use crate::session::Session;
+use crate::session::{Progress, Session};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Direction {
@@ -29,6 +29,8 @@ pub struct Options {
     pub force: bool,
     /// Journal indices to touch; None means all of them.
     pub only: Option<Vec<bool>>,
+    /// Positions in replay order to skip, for resuming an interrupted run.
+    pub start: usize,
 }
 
 #[derive(Default, Debug)]
@@ -36,6 +38,8 @@ pub struct Outcome {
     pub done: usize,
     pub skipped: Vec<String>,
     pub actions: Vec<String>,
+    /// Number of replay positions skipped because a previous run did them.
+    pub start: usize,
 }
 
 #[derive(PartialEq, Eq, Debug)]
@@ -169,30 +173,64 @@ fn apply_xattr(path: &Path, name: &[u8], bak: &[u8]) -> io::Result<()> {
 }
 
 pub fn run(s: &Session, dir: Direction, opts: &Options) -> io::Result<Outcome> {
-    let mut out = Outcome::default();
+    let redo = dir == Direction::Redo;
+    let track = !opts.dry_run && opts.only.is_none() && !s.entries.is_empty();
     let indices: Vec<usize> = if dir == Direction::Undo {
         (0..s.entries.len()).rev().collect()
     } else {
         (0..s.entries.len()).collect()
     };
-    for i in indices {
-        if let Some(only) = &opts.only {
-            if !only.get(i).copied().unwrap_or(false) {
-                continue;
+    let start = opts.start.min(indices.len());
+    let mut out = Outcome {
+        start,
+        ..Outcome::default()
+    };
+    for (pos, i) in indices.iter().copied().enumerate().skip(start) {
+        if track {
+            s.write_progress(Progress {
+                redo,
+                inflight: true,
+                cursor: pos,
+            })?;
+        }
+        match apply_one(s, i, dir, opts, &mut out) {
+            Ok(Step::Applied) => out.done += 1,
+            Ok(_) => {}
+            Err(e) => {
+                // Leave the record at this entry, not past it, so a rerun
+                // retries the one that failed.
+                if track {
+                    let _ = s.write_progress(Progress {
+                        redo,
+                        inflight: false,
+                        cursor: pos,
+                    });
+                }
+                return Err(e);
             }
         }
-        if apply_one(s, i, dir, opts, &mut out)? == Step::Applied && !opts.dry_run {
-            out.done += 1;
-        }
+    }
+    if track {
+        s.write_progress(Progress {
+            redo,
+            inflight: false,
+            cursor: indices.len(),
+        })?;
     }
     // Selective replays leave the session state alone: the journal stays
     // consistent either way, and full undo/redo still works.
-    if !opts.dry_run && opts.only.is_none() && out.done > 0 {
-        if dir == Direction::Undo {
-            s.mark_undone()?;
-        } else {
-            s.clear_undone()?;
+    if !opts.dry_run && opts.only.is_none() {
+        let touched = out.done > 0 || start > 0;
+        if touched {
+            if dir == Direction::Undo && !s.undone {
+                s.mark_undone()?;
+            } else if dir == Direction::Redo && s.undone {
+                s.clear_undone()?;
+            }
         }
+    }
+    if track {
+        s.clear_progress();
     }
     Ok(out)
 }

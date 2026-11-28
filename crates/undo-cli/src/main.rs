@@ -201,6 +201,51 @@ fn report(res: &Outcome, opts: &Options, dir: Direction) {
     }
 }
 
+/// Picks up where an interrupted full replay stopped.
+///
+/// The record says the entry at `cursor` was in flight; assume it landed and
+/// start after it. Replaying a `mod` or `exchange` twice would swap the file
+/// back, so the safer failure is an undo that stops one entry short, which a
+/// `redo` followed by `undo` fixes.
+fn with_resume(s: &Session, dir: Direction, opts: &Options) -> Options {
+    if opts.dry_run || opts.only.is_some() {
+        return opts.clone();
+    }
+    let Some(p) = s.progress() else {
+        return opts.clone();
+    };
+    if p.redo != (dir == Direction::Redo) {
+        // A replay in the other direction never finished; starting over is
+        // self-correcting because every step checks the current state.
+        s.clear_progress();
+        return opts.clone();
+    }
+    let start = p.cursor + usize::from(p.inflight);
+    if start == 0 {
+        return opts.clone();
+    }
+    if (dir == Direction::Undo && s.undone) || (dir == Direction::Redo && !s.undone) {
+        // The replay finished; only its completion record was left behind.
+        s.clear_progress();
+        return opts.clone();
+    }
+    let start = start.min(s.entries.len());
+    eprintln!(
+        "undo: resuming an interrupted {} at change {} of {}",
+        if dir == Direction::Undo {
+            "undo"
+        } else {
+            "redo"
+        },
+        start + 1,
+        s.entries.len()
+    );
+    Options {
+        start,
+        ..opts.clone()
+    }
+}
+
 fn cmd_apply(s: &Session, dir: Direction, opts: &Options, yes: bool) -> i32 {
     if s.entries.is_empty() {
         eprintln!("undo: session recorded no changes");
@@ -246,6 +291,19 @@ fn cmd_apply(s: &Session, dir: Direction, opts: &Options, yes: bool) -> i32 {
         return 1;
     }
 
+    if dir == Direction::Undo && s.undone {
+        eprintln!(
+            "undo: session was already undone (undo redo {} to re-apply)",
+            s.short_id()
+        );
+        return 1;
+    }
+    if dir == Direction::Redo && !s.undone {
+        eprintln!("undo: session is not undone, nothing to redo");
+        return 1;
+    }
+
+    let opts = with_resume(s, dir, opts);
     preview(s, opts.dry_run);
     if !opts.dry_run && !yes {
         let prompt = if dir == Direction::Undo {
@@ -258,9 +316,9 @@ fn cmd_apply(s: &Session, dir: Direction, opts: &Options, yes: bool) -> i32 {
             return 0;
         }
     }
-    match restore::run(s, dir, opts) {
+    match restore::run(s, dir, &opts) {
         Ok(res) => {
-            report(&res, opts, dir);
+            report(&res, &opts, dir);
             0
         }
         Err(e) => {
@@ -684,7 +742,8 @@ fn revert_many(sessions: Vec<Session>, opts: &Options, yes: bool) -> i32 {
     let mut total = 0;
     let mut count = 0;
     for s in &sessions {
-        match restore::run(s, Direction::Undo, opts) {
+        let sopts = with_resume(s, Direction::Undo, opts);
+        match restore::run(s, Direction::Undo, &sopts) {
             Ok(res) => {
                 for w in &res.skipped {
                     eprintln!("skipped: {w}");
@@ -1109,6 +1168,7 @@ fn canary_test(shim: &Path) -> Result<String, String> {
             force: false,
             dry_run: false,
             only: None,
+            start: 0,
         };
         let res =
             restore::run(&fresh, Direction::Undo, &opts).map_err(|e| format!("restore: {e}"))?;
@@ -1238,6 +1298,9 @@ fn cmd_interactive(opts: &Options, yes: bool) -> i32 {
         }
     }
 
+    if opts.only.is_none() {
+        opts = with_resume(s, dir, &opts);
+    }
     if !opts.dry_run && !yes && !confirm(&format!("{verb}? [y/N] ")) {
         println!("aborted");
         return 0;

@@ -51,3 +51,7 @@ Everything in `crates/undo-shim` runs inside someone else's libc call:
 - `checkpoints/` sits next to `sessions/` and is our own addition: any command
   that removes sessions (`gc`, `purge`) must keep or prune the checkpoints
   that name them.
+- A full replay writes `progress` (10 bytes: direction, in-flight flag, cursor
+  as u64) before each entry, and `gc` keeps any session that has one. A resume
+  assumes the in-flight entry landed; never turn that into a re-apply, since
+  `mod` and `exchange` swap back instead of forward.

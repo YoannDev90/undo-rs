@@ -12,11 +12,14 @@
 //! pinned   marker set by `undo pin`; `undo gc` leaves the session alone
 //! degraded why the shim stopped recording
 //! budget   bytes stored so far, shared by every process in the session
+//! progress resume point of an interrupted full undo/redo
 //! ```
+//!
+//! `progress` is our own addition and the Go CLI ignores it.
 
 use std::fs;
 use std::io;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{FileExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -38,6 +41,20 @@ pub struct Session {
 }
 
 const REMOVING_SUFFIX: &str = ".removing";
+
+/// Where an interrupted full replay stopped.
+///
+/// `cursor` counts positions in replay order (newest first for undo), not
+/// journal indices. `inflight` says whether the position at `cursor` was
+/// being attempted when the record was written: a resume assumes it landed
+/// and starts after it, because replaying a `mod` or `exchange` a second
+/// time would swap the file back instead of forward.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Progress {
+    pub redo: bool,
+    pub inflight: bool,
+    pub cursor: usize,
+}
 
 pub fn data_dir() -> PathBuf {
     if let Some(d) = std::env::var_os("UNDO_DATA_DIR") {
@@ -118,6 +135,39 @@ impl Session {
             Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
             _ => Ok(()),
         }
+    }
+
+    pub fn progress(&self) -> Option<Progress> {
+        let b = fs::read(self.dir.join("progress")).ok()?;
+        if b.len() < 10 {
+            return None;
+        }
+        Some(Progress {
+            redo: b[0] == 1,
+            inflight: b[1] == 1,
+            cursor: usize::try_from(u64::from_le_bytes(b[2..10].try_into().ok()?)).ok()?,
+        })
+    }
+
+    pub fn has_progress(&self) -> bool {
+        self.dir.join("progress").exists()
+    }
+
+    pub fn write_progress(&self, p: Progress) -> io::Result<()> {
+        let mut buf = [0u8; 10];
+        buf[0] = u8::from(p.redo);
+        buf[1] = u8::from(p.inflight);
+        buf[2..].copy_from_slice(&(p.cursor as u64).to_le_bytes());
+        let f = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(self.dir.join("progress"))?;
+        f.write_all_at(&buf, 0)
+    }
+
+    pub fn clear_progress(&self) {
+        let _ = fs::remove_file(self.dir.join("progress"));
     }
 
     /// Deletes the session and its backups.
@@ -343,7 +393,7 @@ pub fn gc(keep: usize, max_bytes: u64, protect: &[String]) -> io::Result<usize> 
     let mut kept = 0;
     let mut total = 0u64;
     for s in list()? {
-        if s.live() || s.pinned || protect.iter().any(|id| id == &s.id) {
+        if s.live() || s.pinned || s.has_progress() || protect.iter().any(|id| id == &s.id) {
             continue;
         }
         if s.entries.is_empty() {

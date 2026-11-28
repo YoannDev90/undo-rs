@@ -379,6 +379,48 @@ check 'import json,sys; m={str(x["id"]):x for x in map(json.loads,sys.stdin) if 
 [[ -f $c/a.txt ]] && ok "restore brought the file back" || no "restore brought the file back"
 export UNDO_DATA_DIR=$old_store
 
+echo "== interrupted undo =="
+old_store=$UNDO_DATA_DIR
+export UNDO_DATA_DIR=$work/resume-store
+c=$(fresh)
+for f in a b c; do printf '%s\n' "$f" >"$c/$f"; done
+run "$c" 'rm a b c' >/dev/null 2>&1
+id=$("$bin" list --json | python3 -c 'import json,sys; print(json.load(sys.stdin)[0]["id"])')
+# Undo replays newest first, so the first entry is c. Pretend it landed and
+# the process died before the record moved on.
+printf 'c\n' >"$c/c"
+python3 - "$UNDO_DATA_DIR/sessions/$id/progress" <<'EOF'
+import struct, sys
+with open(sys.argv[1], "wb") as f:
+    f.write(bytes([0, 1]) + struct.pack("<Q", 0))
+EOF
+out=$("$bin" -y 2>&1)
+[[ $out == *"resuming an interrupted undo at change 2 of 3"* ]] && ok "undo resumes a half-applied session" || no "undo resumes a half-applied session ($out)"
+[[ -f $c/a && -f $c/b && -f $c/c ]] && ok "resume finishes the remaining files" || no "resume finishes the remaining files"
+[[ $out == *"restored 2 changes"* ]] && ok "resume reports only the new work" || no "resume reports only the new work ($out)"
+[[ ! -e $UNDO_DATA_DIR/sessions/$id/progress ]] && ok "resume clears the record" || no "resume clears the record"
+"$bin" -y >/dev/null 2>&1
+[[ $? -eq 1 ]] && ok "resumed session is marked undone" || no "resumed session is marked undone"
+
+# An unfinished replay is never pruned, even when it is the oldest session.
+c=$(fresh)
+printf 'x\n' >"$c/x1"
+run "$c" 'rm x1' >/dev/null 2>&1
+old=$("$bin" list --json | python3 -c 'import json,sys; print(json.load(sys.stdin)[0]["id"])')
+printf 'y\n' >"$c/x2"
+run "$c" 'rm x2' >/dev/null 2>&1
+python3 - "$UNDO_DATA_DIR/sessions/$old/progress" <<'EOF'
+import struct, sys
+with open(sys.argv[1], "wb") as f:
+    f.write(bytes([0, 0]) + struct.pack("<Q", 0))
+EOF
+UNDO_KEEP=1 "$bin" gc >/dev/null 2>&1
+[[ -d $UNDO_DATA_DIR/sessions/$old ]] && ok "gc keeps a session mid-undo" || no "gc keeps a session mid-undo"
+rm -f "$UNDO_DATA_DIR/sessions/$old/progress"
+UNDO_KEEP=1 "$bin" gc >/dev/null 2>&1
+[[ ! -d $UNDO_DATA_DIR/sessions/$old ]] && ok "gc drops it once the record is gone" || no "gc drops it once the record is gone"
+export UNDO_DATA_DIR=$old_store
+
 echo
 if [[ $fails -eq 0 ]]; then
     echo "all tests passed"
