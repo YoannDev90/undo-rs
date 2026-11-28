@@ -95,8 +95,11 @@ jobs:
       - name: Cross toolchain
         run: |
           sudo apt-get update -qq
+          # `qemu-user-static` became a virtual package on the runner image
+          # and stopped resolving; `qemu-user-binfmt` depends on `qemu-user`,
+          # which is where /usr/bin/qemu-aarch64 comes from
           sudo apt-get install -y --no-install-recommends \
-            gcc-aarch64-linux-gnu qemu-user-static
+            gcc-aarch64-linux-gnu qemu-user-binfmt
 
       # Built is not run, and the shim is the part that goes wrong quietly.
       - name: Link it and run --version under qemu
@@ -104,7 +107,8 @@ jobs:
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
         run: |
           cargo build --release --locked --target aarch64-unknown-linux-gnu
-          qemu-aarch64-static -L /usr/aarch64-linux-gnu \
+          qemu=$(command -v qemu-aarch64 || command -v qemu-aarch64-static)
+          "$qemu" -L /usr/aarch64-linux-gnu \
             ./target/aarch64-unknown-linux-gnu/release/undo --version
 
   # musl used to be a `cargo check` and nothing more, and that hid two
