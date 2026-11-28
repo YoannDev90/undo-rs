@@ -97,9 +97,11 @@ jobs:
           sudo apt-get update -qq
           # `qemu-user-static` became a virtual package on the runner image
           # and stopped resolving; `qemu-user-binfmt` depends on `qemu-user`,
-          # which is where /usr/bin/qemu-aarch64 comes from
+          # which is where /usr/bin/qemu-aarch64 comes from. The aarch64 glibc
+          # development files are no longer pulled in by the gcc cross
+          # package, and without them the link stops at a missing crti.o.
           sudo apt-get install -y --no-install-recommends \
-            gcc-aarch64-linux-gnu qemu-user-binfmt
+            gcc-aarch64-linux-gnu libc6-dev-arm64-cross qemu-user-binfmt
 
       # Built is not run, and the shim is the part that goes wrong quietly.
       - name: Link it and run --version under qemu
