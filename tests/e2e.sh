@@ -338,6 +338,47 @@ else
 fi
 export UNDO_DATA_DIR=$old_store
 
+echo "== mcp =="
+old_store=$UNDO_DATA_DIR
+export UNDO_DATA_DIR=$work/mcp-store
+c=$(fresh)
+printf 'mcp\n' >"$c/m.txt"
+run "$c" 'rm m.txt' >/dev/null 2>&1
+mcp_req() { printf '%s\n' "$@" | "$bin" mcp 2>/dev/null; }
+out=$(mcp_req \
+    '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"0"}}}' \
+    '{"jsonrpc":"2.0","method":"notifications/initialized"}' \
+    '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' \
+    '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"undo_list","arguments":{}}}' \
+    '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"undo_revert","arguments":{"dry_run":true}}}')
+check() { printf '%s' "$out" | python3 -c "$1" 2>/dev/null && ok "$2" || no "$2"; }
+check 'import json,sys; m={str(x["id"]):x for x in map(json.loads,sys.stdin) if "id" in x}; assert m["1"]["result"]["serverInfo"]["name"]=="undo"' "initialize names the server"
+check 'import json,sys; m={str(x["id"]):x for x in map(json.loads,sys.stdin) if "id" in x}; assert {"undo_list","undo_revert","undo_restore"} <= {t["name"] for t in m["2"]["result"]["tools"]}' "tools/list exposes the undo tools"
+check 'import json,sys; m={str(x["id"]):x for x in map(json.loads,sys.stdin) if "id" in x}; assert "rm m.txt" in m["3"]["result"]["content"][0]["text"]' "undo_list shows the command"
+check 'import json,sys; m={str(x["id"]):x for x in map(json.loads,sys.stdin) if "id" in x}; assert "would revert" in m["4"]["result"]["content"][0]["text"]' "undo_revert dry-run reports the change"
+[[ ! -f $c/m.txt ]] && ok "dry-run left the file deleted" || no "dry-run left the file deleted"
+
+out=$(mcp_req \
+    '{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"undo_revert","arguments":{}}}' \
+    '{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"undo_revert","arguments":{}}}' \
+    '{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"no_such_tool","arguments":{}}}')
+check 'import json,sys; m={str(x["id"]):x for x in map(json.loads,sys.stdin) if "id" in x}; assert m["5"]["result"]["isError"] is False' "undo_revert restores the session"
+[[ -f $c/m.txt ]] && ok "revert brought the file back" || no "revert brought the file back"
+check 'import json,sys; m={str(x["id"]):x for x in map(json.loads,sys.stdin) if "id" in x}; assert m["6"]["result"]["isError"] is True' "undo_revert reports nothing left to undo"
+check 'import json,sys; m={str(x["id"]):x for x in map(json.loads,sys.stdin) if "id" in x}; assert m["7"]["error"]["code"]==-32602' "unknown tool is a JSON-RPC error"
+
+printf 'one\n' >"$c/a.txt"
+run "$c" 'rm a.txt' >/dev/null 2>&1
+out=$(mcp_req \
+    '{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"undo_checkpoint","arguments":{"name":"mcp-point"}}}' \
+    '{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"undo_checkpoints","arguments":{}}}' \
+    '{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"undo_restore","arguments":{"name":"mcp-point"}}}')
+check 'import json,sys; m={str(x["id"]):x for x in map(json.loads,sys.stdin) if "id" in x}; assert m["11"]["result"]["isError"] is False' "undo_checkpoint writes a name"
+check 'import json,sys; m={str(x["id"]):x for x in map(json.loads,sys.stdin) if "id" in x}; assert "mcp-point" in m["12"]["result"]["content"][0]["text"]' "undo_checkpoints lists it"
+check 'import json,sys; m={str(x["id"]):x for x in map(json.loads,sys.stdin) if "id" in x}; assert m["13"]["result"]["isError"] is False' "undo_restore goes back"
+[[ -f $c/a.txt ]] && ok "restore brought the file back" || no "restore brought the file back"
+export UNDO_DATA_DIR=$old_store
+
 echo
 if [[ $fails -eq 0 ]]; then
     echo "all tests passed"

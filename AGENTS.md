@@ -41,10 +41,13 @@ Everything in `crates/undo-shim` runs inside someone else's libc call:
 
 ## Conventions
 
-- Edition 2024, `libc` is the only dependency, `panic = "abort"` in every
-  profile.
+- Edition 2024, `panic = "abort"` in every profile; `libc` is the only
+  dependency of `undo-core` and `undo-shim`, `undo-cli` also uses
+  `serde_json` for the MCP transport.
 - `cargo fmt --check` is enforced in CI; build with `RUSTFLAGS=-D warnings`.
 - Keep user-facing messages in the CLI (`crates/undo-cli`), not in the shim.
+- The MCP server shells out to its own binary so tool output matches the CLI;
+  keep the tool mappings thin and do not add logic there.
 - `checkpoints/` sits next to `sessions/` and is our own addition: any command
   that removes sessions (`gc`, `purge`) must keep or prune the checkpoints
   that name them.

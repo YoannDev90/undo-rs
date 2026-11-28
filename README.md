@@ -50,9 +50,11 @@ Working, and tested against real filesystem operations:
 `undo`, `undo redo`, `undo list`, `undo log`, `undo show`, `undo diff`,
 `undo apply`, `undo run`, `undo gc`, `undo purge`, `undo pin`, `undo unpin`,
 `undo undo <N>`, `undo checkpoint`, `undo checkpoints`, `undo restore`,
-`undo uncheckpoint`, `undo doctor` and `undo -i` are implemented, with
-`-n/--dry-run`, `-y/--yes`, `--force` and `--json`. `undo run --json`
-prints one JSON line describing the capture, for scripts and agents.
+`undo uncheckpoint`, `undo doctor`, `undo mcp` and `undo -i` are
+implemented, with `-n/--dry-run`, `-y/--yes`, `--force` and `--json`.
+`undo run --json` prints one JSON line describing the capture, and
+`undo mcp` serves the same operations to agents over
+[MCP](#mcp-server).
 
 Not ported (yet): `upgrade`, `uninstall`, the install script, completions,
 packaging, and the website. None of them are interesting for a port; see
@@ -123,7 +125,7 @@ below), and `checkpoints/` is ours: the Go CLI does not look at it.
 | Path | What it is |
 | --- | --- |
 | `crates/undo-core` | journal parse/encode, session directories, replay engine, limits |
-| `crates/undo-cli` | the `undo` binary: subcommands, prompts, unified diff |
+| `crates/undo-cli` | the `undo` binary: subcommands, prompts, unified diff, MCP server |
 | `crates/undo-shim` | `libundo.so`: the interposers, backups, ignore rules, budgets |
 
 ## Differences from the Go implementation
@@ -188,7 +190,9 @@ deletions, `rm -rf` of a tree, `>` truncation, `mv` over an existing file,
 toggling, a non-UTF-8 filename, mtime restore, xattr restore (including
 through a truncation, which exercises the attribute copy), no-op `chown`,
 exit-code passthrough, `--json`, `log --since/--limit`, `pin` surviving `gc`,
-`undo undo <n>` (including dry-run and a bad count) and `doctor`.
+`undo undo <n>` (including dry-run and a bad count), `doctor`, checkpoints
+and `run --json`, then the MCP handshake, tool listing, a dry-run, a revert,
+an unknown tool, and checkpoint/restore through the server.
 
 Then add the hook for your shell and open a new terminal:
 
@@ -198,6 +202,46 @@ echo 'source ~/.local/share/undo/undo.zsh'  >> ~/.zshrc    # zsh
 echo 'source ~/.local/share/undo/undo.fish' >> ~/.config/fish/config.fish
 undo doctor
 ```
+
+## MCP server
+
+`undo mcp` speaks the Model Context Protocol over stdin/stdout, so an agent
+can inspect the store and revert its own last command. It is the CLI behind
+nine tools, not a second implementation:
+
+| Tool | What it does |
+| --- | --- |
+| `undo_list` | recent sessions, newest first (`limit`) |
+| `undo_log` | recent commands, oldest first (`since`, `limit`) |
+| `undo_show` | what a session changed (`id`, defaults to the latest) |
+| `undo_diff` | the same, with unified content diffs |
+| `undo_revert` | revert a session or the latest undoable one (`id`, `dry_run`, `force`) |
+| `undo_redo` | re-apply an undone session (`id`, `dry_run`, `force`) |
+| `undo_checkpoint` | name the state before a session (`name`, `id`) |
+| `undo_checkpoints` | list named checkpoints |
+| `undo_restore` | go back to a checkpoint (`name`, `dry_run`) |
+
+Register it with any MCP client:
+
+```json
+{
+  "mcpServers": {
+    "undo": {
+      "command": "undo",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+The server only reads and reverts: it never runs arbitrary commands, so an
+agent keeps using its own shell and calls `undo_revert` when the result was
+not what it wanted. Every tool runs against the store selected by
+`UNDO_DATA_DIR` in the server's environment, and `undo doctor` checks that
+store before the agent starts.
+
+`undo-cli` links `serde_json` for the JSON-RPC transport; `undo-core` and
+the shim still depend on `libc` alone.
 
 ## Extending
 
@@ -245,10 +289,11 @@ Writing it from the CLI alone is not enough: the shell hook creates sessions
 inside the shim, so the writer has to live there or the index has to be
 rebuilt from directory mtimes.
 
-**7. Agent integration.** `--json` and `undo run --json` are in. The next
-step is a small MCP server, so an agent that just ran a destructive command
-can revert its own last action instead of asking for help. Sandboxed agents
-do exactly the things this tool is for.
+**7. Agent integration.** `undo run --json` and `undo mcp` are in. What is
+missing is the reverse direction: a `undo_run` tool that captures a command
+the agent asks for, and sessions exposed as MCP resources so a client can
+browse them without a tool call per session. Sandboxed agents do exactly
+the things this tool is for.
 
 **8. Performance.** Every intercepted call does a `getenv`, a TLS lookup, an
 `lstat` and an ignore scan. Per-directory ignore verdicts cached in the shim,

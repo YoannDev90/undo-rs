@@ -1,6 +1,7 @@
 //! undo -- revert what the last command did to the filesystem.
 
 mod diff;
+mod mcp;
 
 use std::env;
 use std::ffi::OsString;
@@ -45,6 +46,7 @@ usage:
   undo gc                 prune old, empty, and oversized sessions
   undo purge              delete all stored sessions and backups
   undo doctor             check the install and run a live self-test
+  undo mcp                serve MCP tools on stdin/stdout (for agents)
 
 flags:
   -n, --dry-run   show what would happen without doing it
@@ -122,6 +124,7 @@ fn main() -> ExitCode {
         "gc" => cmd_gc(args.get(1).map(String::as_str) == Some("--auto")),
         "purge" => cmd_purge(yes, opts.force),
         "doctor" => cmd_doctor(),
+        "mcp" => mcp::serve(),
         "apply" => match args.get(1) {
             Some(id) => match sess::get(id) {
                 Ok(s) => cmd_apply(&s, Direction::Undo, &opts, yes),
@@ -194,7 +197,7 @@ fn report(res: &Outcome, opts: &Options, dir: Direction) {
         } else {
             "re-applied"
         };
-        println!("{verb} {} change(s)", res.done);
+        println!("{verb} {}", changes(res.done));
     }
 }
 
@@ -837,7 +840,7 @@ fn cmd_gc(auto: bool) -> i32 {
     match sess::gc(limits.keep, limits.max_store, &protect) {
         Ok(n) => {
             if !auto {
-                println!("removed {n} session(s)");
+                println!("removed {}", plural_sessions(n));
             }
             0
         }
@@ -864,8 +867,8 @@ fn cmd_purge(yes: bool, force: bool) -> i32 {
     }
     if !yes
         && !confirm(&format!(
-            "delete {} session(s) and every stored backup? [y/N] ",
-            sessions.len()
+            "delete {} and every stored backup? [y/N] ",
+            plural_sessions(sessions.len())
         ))
     {
         println!("aborted");
@@ -885,10 +888,10 @@ fn cmd_purge(yes: bool, force: bool) -> i32 {
             removed += 1;
         }
     }
-    println!("purged {removed} session(s)");
+    println!("purged {}", plural_sessions(removed));
     if let Ok(dropped) = checkpoint::prune() {
         if dropped > 0 {
-            println!("cleared {dropped} checkpoint(s)");
+            println!("cleared {}", plural_checkpoints(dropped));
         }
     }
     0
@@ -1114,8 +1117,8 @@ fn canary_test(shim: &Path) -> Result<String, String> {
         }
         match fs::read(&canary) {
             Ok(body) if body == b"undo doctor canary\n" => Ok(format!(
-                "captured and restored a canary ({} change(s))",
-                res.done
+                "captured and restored a canary ({})",
+                changes(res.done)
             )),
             Ok(_) => Err("the canary came back with different content".into()),
             Err(e) => Err(format!("the canary did not come back: {e}")),
@@ -1287,6 +1290,22 @@ fn commands(n: usize) -> String {
         "1 command".into()
     } else {
         format!("{n} commands")
+    }
+}
+
+fn plural_sessions(n: usize) -> String {
+    if n == 1 {
+        "1 session".into()
+    } else {
+        format!("{n} sessions")
+    }
+}
+
+fn plural_checkpoints(n: usize) -> String {
+    if n == 1 {
+        "1 checkpoint".into()
+    } else {
+        format!("{n} checkpoints")
     }
 }
 
