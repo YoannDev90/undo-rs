@@ -59,9 +59,10 @@ pub struct Progress {
 }
 
 pub fn data_dir() -> PathBuf {
-    if let Some(d) = std::env::var_os("UNDO_DATA_DIR") {
-        if !d.is_empty() {
-            return PathBuf::from(d);
+    // the file's data_dir first, unless the environment overrides it
+    if let Ok(l) = crate::conf::load() {
+        if let Some(d) = l.settings.data_dir {
+            return d;
         }
     }
     let base = match std::env::var_os("XDG_DATA_HOME") {

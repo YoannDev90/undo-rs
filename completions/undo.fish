@@ -2,7 +2,7 @@
 
 complete -c undo -f
 
-set -l undo_subcommands undo redo list log show diff apply run shell gc purge pin unpin checkpoint checkpoints uncheckpoint restore doctor mcp uninstall
+set -l undo_subcommands undo redo list log show diff apply run shell gc purge pin unpin checkpoint checkpoints uncheckpoint restore config doctor mcp uninstall
 
 complete -c undo -n "not __fish_seen_subcommand_from $undo_subcommands" -a undo -d 'revert the most recent command'
 complete -c undo -n "not __fish_seen_subcommand_from $undo_subcommands" -a redo -d 're-apply an undone session'
@@ -21,6 +21,7 @@ complete -c undo -n "not __fish_seen_subcommand_from $undo_subcommands" -a check
 complete -c undo -n "not __fish_seen_subcommand_from $undo_subcommands" -a checkpoints -d 'list named checkpoints'
 complete -c undo -n "not __fish_seen_subcommand_from $undo_subcommands" -a uncheckpoint -d 'forget a checkpoint'
 complete -c undo -n "not __fish_seen_subcommand_from $undo_subcommands" -a restore -d 'go back to a checkpoint'
+complete -c undo -n "not __fish_seen_subcommand_from $undo_subcommands" -a config -d 'show the settings file'
 complete -c undo -n "not __fish_seen_subcommand_from $undo_subcommands" -a doctor -d 'check the install'
 complete -c undo -n "not __fish_seen_subcommand_from $undo_subcommands" -a mcp -d 'serve MCP tools'
 complete -c undo -n "not __fish_seen_subcommand_from $undo_subcommands" -a uninstall -d 'remove the installed files'
@@ -37,5 +38,10 @@ complete -c undo -n "__fish_seen_subcommand_from log" -l limit -d 'how many line
 complete -c undo -n "__fish_seen_subcommand_from checkpoint" -l ttl -d 'expire after this long' -x -a '30m 2h 7d 30d'
 complete -c undo -n "__fish_seen_subcommand_from gc" -l auto -d 'quiet, for the shell hook'
 complete -c undo -n "__fish_seen_subcommand_from uninstall" -l purge -d 'also delete every stored session'
+complete -c undo -n "__fish_seen_subcommand_from config" -a "path init check edit" -d 'config action'
+complete -c undo -n "__fish_seen_subcommand_from config" -l sh -d 'print export lines'
+complete -c undo -n "__fish_seen_subcommand_from config" -l fish -d 'print set -gx lines'
+complete -c undo -n "__fish_seen_subcommand_from config" -l force -d 'overwrite an existing file'
+complete -c undo -n "__fish_seen_subcommand_from config" -l quiet -d 'say nothing'
 complete -c undo -l help -s h -d 'print usage'
 complete -c undo -l version -s V -d 'print version'

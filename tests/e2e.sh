@@ -15,6 +15,9 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 export UNDO_DATA_DIR=$work/store
 export UNDO_LIB=$lib
+# a path that does not exist, so a real ~/.config/undo/undo.conf cannot
+# change what the suite is testing
+export UNDO_CONFIG=$work/no-such-file.conf
 
 fails=0
 ok() { printf 'ok   %s\n' "$1"; }
@@ -887,6 +890,144 @@ run "$c" 'truncate -s 3M dense.bin'
 [[ $(find "$UNDO_DATA_DIR/blobs" -type f | wc -l) -eq 2 ]] && ok "a dense twin does not share a sparse blob" || no "a dense twin does not share a sparse blob"
 export UNDO_DATA_DIR=$old_store
 
+echo "== the settings file =="
+store1=$work/conf-store
+cat >"$work/undo.conf" <<EOF
+# a settings file, the way a dotfiles manager would carry it
+keep = 3
+max_store = 6M
+data_dir = $store1
+shim = $lib
+EOF
+confrun() { env -u UNDO_DATA_DIR -u UNDO_LIB UNDO_CONFIG=$work/undo.conf "$@"; }
+
+out=$(confrun "$bin" config)
+[[ $(confrun "$bin" config path) == "$work/undo.conf" ]] \
+    && ok "config path names the file" || no "config path names the file"
+grep -qE '^  keep +3 +file line 2' <<<"$out" \
+    && ok "a value from the file is reported with its line" || no "a value from the file is reported with its line"
+grep -qE '^  max_store +6.0 MiB +file line 3' <<<"$out" \
+    && ok "and a size keeps its suffix semantics" || no "and a size keeps its suffix semantics"
+grep -qE '^  data_dir +'"$store1"' +file line 4' <<<"$out" \
+    && ok "and a path" || no "and a path"
+grep -qE '^  default_ignore +on +default' <<<"$out" \
+    && ok "an unset key keeps its default" || no "an unset key keeps its default"
+confrun "$bin" config --sh | grep -qx "export UNDO_KEEP='3'" \
+    && ok "config --sh prints what a hook should export" || no "config --sh prints what a hook should export"
+confrun "$bin" config --fish | grep -qx "set -gx UNDO_KEEP '3'" \
+    && ok "config --fish prints fish syntax" || no "config --fish prints fish syntax"
+
+c=$(fresh)
+printf 'one\n' >"$c/a.txt"
+( cd "$c" && confrun "$bin" run -- sh -c 'rm a.txt' ) >/dev/null 2>&1
+# inside [[ ]] there is no pathname expansion, so the glob goes through echo
+[[ -n $(echo "$store1"/sessions/*/journal) && -s $(echo "$store1"/sessions/*/journal) ]] \
+    && ok "nothing exported: a command records where the file says" || no "nothing exported: a command records where the file says"
+( cd "$c" && confrun "$bin" -y ) >/dev/null 2>&1
+[[ $(cat "$c/a.txt" 2>/dev/null) == one ]] && ok "and undo reads the same place" || no "and undo reads the same place"
+
+# the file reaches the shim, not only the CLI: max_bytes belongs to the shim
+small=$work/conf-small
+cat >"$work/small.conf" <<EOF
+data_dir = $small
+shim = $lib
+max_bytes = 4K
+EOF
+smallrun() { env -u UNDO_DATA_DIR -u UNDO_LIB UNDO_CONFIG=$work/small.conf "$@"; }
+c=$(fresh)
+head -c 8192 /dev/zero >"$c/big"
+printf 'x\n' >"$c/small"
+( cd "$c" && smallrun "$bin" run -- sh -c 'printf tiny > big; printf tiny > small' ) >/dev/null 2>&1
+j=$(ls "$small"/sessions/*/journal 2>/dev/null | head -1)
+# the small file is backed up, the big one is journalled as lost rather than
+# copied: the shim never silently ignores something it could not keep
+[[ -n $j ]] && grep -qE '^mod[[:space:]].*/small' "$j" && grep -qE '^lost[[:space:]].*/big' "$j" \
+    && ok "max_bytes from the file stops the shim backing a big file" \
+    || no "max_bytes from the file stops the shim backing a big file"
+[[ $(wc -c <"$c/big") == 4 ]] && ok "while the write itself still went through" || no "while the write itself still went through"
+
+UNDO_CONFIG=$work/undo.conf UNDO_KEEP=9 "$bin" config | grep -qE '^  keep +9 +env UNDO_KEEP' \
+    && ok "the environment still wins over the file" || no "the environment still wins over the file"
+
+printf 'keep = 3\nkeeep = 4\n' >"$work/bad.conf"
+if UNDO_CONFIG=$work/bad.conf "$bin" config >/dev/null 2>"$work/bad.err"; then
+    no "a typo is refused"
+else
+    ok "a typo is refused"
+fi
+grep -q 'bad.conf:2: unknown key .keeep.' "$work/bad.err" \
+    && ok "with the file, the line and the key" || no "with the file, the line and the key"
+UNDO_CONFIG=$work/bad.conf "$bin" config check >/dev/null 2>&1 \
+    && no "config check fails on it" || ok "config check fails on it"
+
+new=$work/new.conf
+UNDO_CONFIG=$new "$bin" config init >/dev/null 2>&1 \
+    && ok "config init writes the template" || no "config init writes the template"
+grep -q '^# keep = 30' "$new" && ok "the template is all comments" || no "the template is all comments"
+UNDO_CONFIG=$new "$bin" config init >/dev/null 2>&1
+[[ $? -eq 1 ]] && ok "and refuses to overwrite" || no "and refuses to overwrite"
+UNDO_CONFIG=$new "$bin" config init --quiet >/dev/null 2>&1 \
+    && ok "--quiet on an existing file is not an error" || no "--quiet on an existing file is not an error"
+UNDO_CONFIG=$new "$bin" config check >/dev/null 2>&1 \
+    && ok "and the template parses" || no "and the template parses"
+UNDO_CONFIG=$new "$bin" config --sh >/dev/null 2>&1 \
+    && ok "and it exports cleanly" || no "and it exports cleanly"
+
+echo "== the hook reads the settings file =="
+home=$work/home
+mkdir -p "$home/.config/undo"
+printf 'keep = 4\ndata_dir = %s\nshim = %s\nignore = build\n' "$work/hook-store" "$lib" \
+    >"$home/.config/undo/undo.conf"
+hook_out=$(cd "$work" && env -u UNDO_DATA_DIR -u UNDO_LIB -u UNDO_KEEP -u UNDO_CONFIG \
+    -u UNDO_IGNORE HOME=$home "PATH=$(dirname "$bin"):$PATH" \
+    bash -c 'source "$1"; printf "%s|%s|%s\n" "$UNDO_DATA_DIR" "$UNDO_KEEP" "${UNDO_IGNORE-}"' _ \
+    "$here/shell/undo.bash" 2>/dev/null)
+[[ $hook_out == "$work/hook-store|4|build" ]] \
+    && ok "sourcing the hook with nothing exported picks up all three" \
+    || no "sourcing the hook with nothing exported picks up all three (got $hook_out)"
+cat >"$work/undo.conf" <<EOF
+# a settings file, the way a dotfiles manager would carry it
+keep = 3
+max_store = 6M
+data_dir = $store1
+shim = $lib
+EOF
+
+echo "== capture_shell re-execs once =="
+home2=$work/home2
+mkdir -p "$home2/.config/undo"
+cp "$here/shell/undo.bash" "$home2/.bashrc"
+# The point of the re-exec is the shell's *own* work: a redirection done by a
+# builtin, with no child process to preload. So the test is a builtin
+# redirect, and the difference is whether it reaches the journal. A loop
+# would hang instead of answering, which is why every run is timed.
+builtin_redirect() { # $1 = capture_shell setting; prints that store's journal
+    printf 'data_dir = %s\nshim = %s\ncapture_shell = %s\n' \
+        "$work/capture-$1" "$lib" "$1" >"$home2/.config/undo/undo.conf"
+    rm -rf "$work/cap-$1"
+    mkdir -p "$work/cap-$1"
+    (
+        cd "$work/cap-$1" &&
+            printf 'printf x > builtin.txt\nexit\n' |
+            timeout -k 1 20 env -u UNDO_CONFIG -u UNDO_LIB -u UNDO_DATA_DIR -u UNDO_KEEP \
+                -u UNDO_IGNORE -u UNDO_SESSION -u LD_PRELOAD HOME=$home2 \
+                "PATH=$(dirname "$bin"):$PATH" script -qec "bash -i" /dev/null >/dev/null 2>&1
+    )
+    cat "$work"/capture-"$1"/sessions/*/journal 2>/dev/null
+}
+if command -v script >/dev/null 2>&1; then
+    cap=$(builtin_redirect on)
+    [[ $cap == *builtin.txt* ]] \
+        && ok "capture_shell records what the shell's own builtin wrote" \
+        || no "capture_shell records what the shell's own builtin wrote (got '$cap')"
+    cap=$(builtin_redirect off)
+    [[ -z $cap ]] \
+        && ok "and without it a builtin redirect is not captured" \
+        || no "and without it a builtin redirect is not captured (got '$cap')"
+else
+    echo "skip  capture_shell needs script(1) to give it a terminal"
+fi
+
 echo "== install and uninstall =="
 old_store=$UNDO_DATA_DIR
 export UNDO_DATA_DIR=$work/install-store
@@ -894,8 +1035,12 @@ c=$(fresh)
 printf 'gone\n' >"$c/i1.txt"
 run "$c" 'rm i1.txt'
 p=$work/prefix
-"$here/install.sh" --prefix "$p" --no-build --bin "$bin" --lib "$lib" >/dev/null 2>&1 \
+ihome=$work/install-home
+mkdir -p "$ihome"
+env -u UNDO_CONFIG HOME="$ihome" "$here/install.sh" --prefix "$p" --no-build --bin "$bin" --lib "$lib" >/dev/null 2>&1 \
     && ok "install.sh installs" || no "install.sh installs"
+[[ -r $ihome/.config/undo/undo.conf ]] \
+    && ok "and writes the settings template" || no "and writes the settings template"
 [[ -x $p/bin/undo && -r $p/lib/undo/libundo.so && -r $p/share/undo/undo.bash ]] \
     && ok "binary, shim and hooks land in the prefix" || no "binary, shim and hooks land in the prefix"
 [[ -r $p/share/bash-completion/completions/undo && -r $p/share/fish/vendor_completions.d/undo.fish ]] \
@@ -909,6 +1054,7 @@ env -u UNDO_LIB "$p/bin/undo" doctor 2>/dev/null | grep -q "shim $p/lib/undo/lib
 "$p/bin/undo" uninstall -y >/dev/null 2>&1 && ok "uninstall runs" || no "uninstall runs"
 [[ -z $(find "$p" -type f 2>/dev/null) ]] && ok "every installed file is gone" || no "every installed file is gone"
 [[ -d $UNDO_DATA_DIR/sessions ]] && ok "the session store survives an uninstall" || no "the session store survives an uninstall"
+[[ -r $ihome/.config/undo/undo.conf ]] && ok "and so do your settings" || no "and so do your settings"
 export UNDO_DATA_DIR=$old_store
 
 echo "== bash completion =="

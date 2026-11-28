@@ -70,6 +70,12 @@ reply=$(PATH=$fake:$PATH bash -c '
 ' _ "$here")
 [[ $reply == *1795859567826922* ]] && ok "bash: show offers a session id" ||
     no "bash: show offers a session id (got $reply)"
+reply=$(PATH=$fake:$PATH bash -c '
+    source "$1/completions/undo.bash"
+    COMP_WORDS=(undo config ""); COMP_CWORD=2; _undo; printf "%s " "${COMPREPLY[@]}"
+' _ "$here")
+[[ $reply == *init* && $reply == *--sh* ]] && ok "bash: config offers its actions and --sh" ||
+    no "bash: config offers its actions and --sh (got $reply)"
 
 # ------------------------------------------------------------------- zsh
 if zsh -n "$here/completions/_undo" 2>/dev/null; then
@@ -117,6 +123,9 @@ if fish --no-execute "$here/completions/undo.fish" 2>/dev/null; then
 else
     no "fish: the completion parses"
 fi
+reply=$(PATH=$fake:$PATH fish -c "source $here/completions/undo.fish; complete -C 'undo config '" 2>&1)
+[[ $reply == *init* ]] && ok "fish: config offers its actions" ||
+    no "fish: config offers its actions (got $reply)"
 reply=$(PATH=$fake:$PATH fish -c "source $here/completions/undo.fish; complete -C 'undo res'" 2>&1)
 [[ $reply == restore* ]] && ok "fish: undo res -> ${reply%%[[:space:]]*}" || no "fish: undo res (got $reply)"
 reply=$(PATH=$fake:$PATH fish -c "source $here/completions/undo.fish; complete -C 'undo restore '" 2>&1)

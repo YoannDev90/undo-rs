@@ -3,6 +3,13 @@
 # Needs bash >= 5 (EPOCHREALTIME).
 
 [[ -n ${EPOCHREALTIME-} ]] || return 0
+
+# Settings come from one file, ~/.config/undo/undo.conf, read through the
+# CLI so the shell and the binary cannot disagree about them. The inline
+# defaults below stay for a CLI too old to know `undo config`.
+if command -v undo >/dev/null 2>&1; then
+    eval "$(command undo config --sh 2>/dev/null)"
+fi
 : "${UNDO_DATA_DIR:=${XDG_DATA_HOME:-$HOME/.local/share}/undo}"
 : "${UNDO_KEEP:=30}"
 
@@ -21,13 +28,25 @@ fi
 mkdir -p -- "$UNDO_DATA_DIR/sessions" 2>/dev/null
 chmod 700 -- "$UNDO_DATA_DIR" "$UNDO_DATA_DIR/sessions" 2>/dev/null
 
-# extra ignore patterns from the config file, colon-joined for the shim.
-# The shim always ignores node_modules/.cache/__pycache__/.git on top.
+# `undo config --sh` already exported the ignore list from the file when it
+# could; this is the fallback for an old CLI. The shim always ignores
+# node_modules/.cache/__pycache__/.git on top.
 : "${UNDO_IGNORE_FILE:=${XDG_CONFIG_HOME:-$HOME/.config}/undo/ignore}"
 if [[ -z ${UNDO_IGNORE-} && -r $UNDO_IGNORE_FILE ]]; then
     _undo_ig=$(grep -vE '^[[:space:]]*(#|$)' "$UNDO_IGNORE_FILE" 2>/dev/null | paste -sd: -)
     [[ -n $_undo_ig ]] && export UNDO_IGNORE=$_undo_ig
     unset _undo_ig
+fi
+
+# capture_shell: re-exec once with the shim already loaded, so redirections
+# the shell performs itself (`echo x > file`) are captured too. Only from
+# .bashrc: the re-exec'd shell is interactive and reads .bashrc again, while
+# any other file would drop the hook and lose capture rather than gain it.
+if [[ ${UNDO_CAPTURE_SHELL-} == 1 && $- == *i* &&
+    ${BASH_SOURCE[0]##*/} == .bashrc &&
+    ":${LD_PRELOAD-}:" != *":$UNDO_LIB:"* ]]; then
+    export LD_PRELOAD="$UNDO_LIB${LD_PRELOAD:+:$LD_PRELOAD}"
+    exec "${BASH:-bash}" -i
 fi
 
 _undo_at_prompt=1

@@ -3,6 +3,11 @@
 
 zmodload zsh/datetime 2>/dev/null
 
+# Settings come from one file, ~/.config/undo/undo.conf, read through the
+# CLI; the inline defaults below are the fallback for an old CLI.
+if (( $+commands[undo] )); then
+    eval "$(command undo config --sh 2>/dev/null)"
+fi
 : ${UNDO_DATA_DIR:=${XDG_DATA_HOME:-$HOME/.local/share}/undo}
 : ${UNDO_KEEP:=30}
 
@@ -32,9 +37,9 @@ if [[ -z ${UNDO_IGNORE-} && -r $UNDO_IGNORE_FILE ]]; then
     unset _undo_pats
 fi
 
-# Optional: re-exec zsh with the shim preloaded so redirections done by the
-# shell itself (echo x > file) are captured too. Set UNDO_CAPTURE_SHELL=1
-# before sourcing. Without it, only child processes are covered.
+# capture_shell = on in the config: re-exec zsh with the shim preloaded so
+# redirections done by the shell itself (echo x > file) are captured too.
+# Without it, only child processes are covered.
 if [[ ${UNDO_CAPTURE_SHELL-} == 1 && -o interactive
       && ":${LD_PRELOAD-}:" != *":$UNDO_LIB:"* ]]; then
     export LD_PRELOAD=$UNDO_LIB${LD_PRELOAD:+:$LD_PRELOAD}

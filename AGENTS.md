@@ -106,6 +106,28 @@ Everything in `crates/undo-shim` runs inside someone else's libc call:
   fish) and CI runs it in its own job. In zsh, `$words[1]` is the command
   itself — the verb is `$words[2]`; and in fish every flag completion needs
   `__fish_seen_subcommand_from`, or every verb offers every flag.
+- Configuration is one file, `~/.config/undo/undo.conf`, parsed by
+  `crates/undo-core/src/conf.rs`. Adding a setting means touching `KEYS`,
+  `ENV`, `Settings`, the parser arm, `env_pairs`, `TEMPLATE` and the README
+  table in the same commit: `KEYS`/`ENV` are positional, and a key in one and
+  not the other indexes the wrong variable. The environment still overrides
+  the file and keeps the original's names, because the shim reads variables
+  inside `open()` and cannot read a file there; the hooks materialise the
+  file with `undo config --sh` (`--fish` for fish) and `undo run`,
+  `undo shell` and the MCP server do it with `conf_env`. Never make the shim
+  parse the conf: a `read()` from inside an interposed `open()` is how you
+  deadlock on the loader's lock or recurse into our own hook.
+- `undo config init` writes a template in which every line is commented out,
+  so writing it changes nothing; it refuses to overwrite without `--force`,
+  and `install.sh` calls it with `--quiet` only when `DESTDIR` is empty. The
+  config is deliberately **not** in the install manifest: uninstall removes
+  what install.sh put there, never the user's settings.
+- `capture_shell = on` makes the hook re-exec the shell once with the shim in
+  `LD_PRELOAD`, so writes the shell performs itself (`echo x > file`) are
+  captured. The guard is the `LD_PRELOAD` check, not an env marker, so a
+  second source of the hook cannot loop; the bash hook additionally requires
+  `BASH_SOURCE[0]` to be `.bashrc`, because that is the only file a re-exec'd
+  interactive bash re-reads.
 - `tests/bench.sh` measures the shim per kind of change (create, overwrite,
   unlink) by compiling a small C loop and running it plainly and armed. Keep
   the numbers in the README honest by re-running it rather than quoting the

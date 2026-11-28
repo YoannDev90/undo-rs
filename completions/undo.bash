@@ -17,7 +17,7 @@ _undo() {
     cur=${COMP_WORDS[COMP_CWORD]}
     prev=${COMP_WORDS[COMP_CWORD-1]}
     local subs="undo redo list log show diff apply run shell gc purge pin unpin
-        checkpoint checkpoints uncheckpoint restore doctor mcp uninstall"
+        checkpoint checkpoints uncheckpoint restore config doctor mcp uninstall"
     local flags="-n --dry-run -y --yes --json --force -h --help -V --version"
 
     if [[ $COMP_CWORD -eq 1 ]]; then
@@ -36,6 +36,13 @@ _undo() {
     gc) COMPREPLY=($(compgen -W "--auto --json" -- "$cur")) ;;
     checkpoint) COMPREPLY=($(compgen -W "--ttl" -- "$cur")) ;;
     uninstall) COMPREPLY=($(compgen -W "--purge $flags" -- "$cur")) ;;
+    config)
+        if [[ $COMP_CWORD -eq 2 ]]; then
+            COMPREPLY=($(compgen -W "path init check edit --sh --fish" -- "$cur"))
+        else
+            COMPREPLY=($(compgen -W "--sh --fish --force --quiet" -- "$cur"))
+        fi
+        ;;
     restore | uncheckpoint) COMPREPLY=($(compgen -W "$(_undo_checkpoints)" -- "$cur")) ;;
     show | diff | apply | redo | pin | unpin | undo)
         COMPREPLY=($(compgen -W "$(_undo_sessions) $flags" -- "$cur"))

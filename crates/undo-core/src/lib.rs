@@ -1,6 +1,7 @@
 //! Core of the undo store: journal parsing, session directories, replay.
 
 pub mod checkpoint;
+pub mod conf;
 pub mod config;
 pub mod journal;
 pub mod restore;

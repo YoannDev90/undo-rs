@@ -396,6 +396,7 @@ fn run_captured(
         .env("UNDO_SESSION", &s.dir)
         .env("LD_PRELOAD", crate::preload(&shim))
         .stdin(Stdio::null());
+    crate::conf_env(&mut cmd);
     if let Some(dir) = str_arg(args, "cwd") {
         cmd.current_dir(dir);
     }

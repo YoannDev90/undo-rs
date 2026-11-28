@@ -60,11 +60,12 @@ what the original writes.
 `undo`, `undo redo`, `undo list`, `undo log`, `undo show`, `undo diff`,
 `undo apply`, `undo run`, `undo shell`, `undo gc`, `undo purge`, `undo pin`,
 `undo unpin`, `undo uninstall`, `undo undo <N>`, `undo checkpoint`,
-`undo checkpoints`, `undo restore`, `undo uncheckpoint`, `undo doctor`,
-`undo mcp` and `undo -i` are implemented, with `-n/--dry-run`, `-y/--yes`,
-`--force` and `--json`.
+`undo checkpoints`, `undo restore`, `undo uncheckpoint`, `undo config`,
+`undo doctor`, `undo mcp` and `undo -i` are implemented, with `-n/--dry-run`,
+`-y/--yes`, `--force` and `--json`.
 `undo run --json` prints one JSON line describing the capture, `--json` also
-works for `list`, `log`, `show`, `diff`, `checkpoints`, `gc` and `doctor`
+works for `list`, `log`, `show`, `diff`, `checkpoints`, `config`, `gc` and
+`doctor`
 so a script never has to parse a table, and `undo mcp` serves the same
 operations to agents over [MCP](#mcp-server).
 
@@ -122,7 +123,9 @@ No daemon, no snapshotting, nothing runs between your commands.
    shell is captured without editing `~/.bashrc`. It needs a terminal, and
    it cannot retrofit a shell that is already running — that is the
    [kernel capture issue](https://github.com/YoannDev90/undo-rs/issues/2);
-   `undo run -- <cmd>` remains the way to capture a single command.
+   `undo run -- <cmd>` remains the way to capture a single command. The hook
+   takes its settings from [`undo.conf`](#configuration), not from exported
+   variables.
 2. **Journal.** While armed, the shim intercepts the destructive libc calls
    in the table above. Before each one goes through it saves the affected
    file into the session and appends a line to the journal. A deletion is
@@ -164,6 +167,66 @@ not look at them, and deleting `index` costs one slower listing.
 | `crates/undo-core` | journal parse/encode, session directories, replay engine, limits |
 | `crates/undo-cli` | the `undo` binary: subcommands, prompts, unified diff, MCP server |
 | `crates/undo-shim` | `libundo.so`: the interposers, backups, ignore rules, budgets |
+
+## Configuration
+
+One file, `~/.config/undo/undo.conf` (`$XDG_CONFIG_HOME` is honoured, and
+`$UNDO_CONFIG` names a different path), so a dotfiles manager can carry the
+whole setup:
+
+```text
+# ~/.config/undo/undo.conf
+keep      = 50
+max_store = 2G
+data_dir  = ~/.cache/undo
+ignore    = target:node_modules:build
+```
+
+It is `key = value` lines, `#` comments, sizes with a K/M/G suffix, `~` and
+relative paths expanded (relative to the file's own directory), and `ignore`
+may be repeated. A typo is an error with a line number instead of a silently
+ignored line, which is what a shell variable could never give you.
+
+```sh
+undo config              # every setting, its value, and where it came from
+undo config init         # write the commented template, never overwriting
+undo config check        # parse the file, warn about paths that do not exist
+undo config edit         # open it in $VISUAL or $EDITOR
+undo config path         # where it is
+```
+
+| key | environment | default | meaning |
+| --- | --- | --- | --- |
+| `keep` | `UNDO_KEEP` | `30` | how many commands are kept, not files |
+| `max_store` | `UNDO_MAX_STORE` | 1 GiB | total store budget, oldest pruned first |
+| `max_bytes` | `UNDO_MAX_BYTES` | 256 MiB | largest file the shim will back up |
+| `min_free` | `UNDO_MIN_FREE` | 2 GiB | stop recording below this much free space; `0` disables |
+| `max_session` | `UNDO_MAX_SESSION` | half of `max_store` | how much one command may store; `0` disables |
+| `data_dir` | `UNDO_DATA_DIR` | `~/.local/share/undo` | where sessions live |
+| `ignore` | `UNDO_IGNORE` | empty | extra ignore patterns, `:` or `,` separated |
+| `ignore_file` | `UNDO_IGNORE_FILE` | `~/.config/undo/ignore` | a plain list, used when `ignore` is empty |
+| `default_ignore` | `UNDO_DEFAULT_IGNORE` | on | skip `node_modules`, `.git`, `target`, `.cache`, ... |
+| `shim` | `UNDO_LIB` | searched for | which `libundo.so` to preload |
+| `shell` | `UNDO_SHELL` | `$SHELL` | which shell `undo shell` starts |
+| `capture_shell` | `UNDO_CAPTURE_SHELL` | off | re-exec the shell once with the shim loaded |
+
+The environment still wins over the file, and it keeps the original's names,
+because it is how the values reach a process that has to act inside
+`open()`: the hooks read the file once with `undo config --sh` (fish uses
+`--fish`) and export what it says, and `undo run`, `undo shell` and the MCP
+server do the same for the commands they spawn. So `UNDO_DATA_DIR=/tmp/x
+undo list` still works for a one-off, and the normal path never exports
+anything by hand. `UNDO_SESSION` is not in this list on purpose: it is
+runtime state, set per command by the hook, not configuration.
+
+`capture_shell = on` restarts the shell once with the shim already in
+`LD_PRELOAD`, which is what makes the shell's *own* work captured —
+`echo x > file`, a builtin, a redirection the shell does without a child
+process. The cost is one shell restart at startup; `undo shell` is the same
+thing for a single shell, without touching your rc. The bash hook only
+re-execs when it is sourced from `.bashrc`, since a re-exec'd interactive
+bash reads `.bashrc` again but would not read any other file it might have
+been sourced from.
 
 ## Differences from the Go implementation
 

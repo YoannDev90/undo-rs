@@ -91,11 +91,19 @@ manifest=$sharedir/install-manifest
 } >"$manifest"
 chmod 0644 "$manifest"
 
+# The settings file is the one place configuration lives. It is written once,
+# from a fully commented template, and deliberately left out of the manifest:
+# a later uninstall removes what this script installed, not your settings.
+if [ -z "$destdir" ]; then
+    "$bindir/undo" config init --quiet 2>/dev/null || true
+fi
+
 printf 'installed undo %s\n' "$("$bin" --version 2>/dev/null | sed 's/^undo //')"
 printf '  binary       %s\n' "$bindir/undo"
 printf '  shim         %s\n' "$libdir/libundo.so"
 printf '  hooks        %s/undo.{bash,zsh,fish}\n' "$sharedir"
 printf '  completions  bash, zsh, fish\n'
+printf '  settings     %s\n' "$(cd "$bindir" && ./undo config path 2>/dev/null || echo "$prefix/share/undo/undo.conf")"
 printf '\n'
 case :$PATH: in
 *:$bindir:*) ;;

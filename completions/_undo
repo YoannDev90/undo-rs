@@ -33,6 +33,7 @@ _undo() {
         'checkpoints:list named checkpoints'
         'uncheckpoint:forget a checkpoint'
         'restore:go back to a checkpoint'
+        'config:show the settings and where each came from'
         'doctor:check the install and run a live self-test'
         'mcp:serve MCP tools on stdin/stdout'
         'uninstall:remove the files install.sh put there'
@@ -61,6 +62,16 @@ _undo() {
         gc) _arguments $flags '--auto[quiet, for the shell hook]' ;;
         checkpoint) _arguments $flags '--ttl[expire after this long]:age' ;;
         uninstall) _arguments $flags '--purge[also delete every stored session]' ;;
+        config)
+            if (( CURRENT == 3 )); then
+                _values 'config' path init check edit
+            else
+                _arguments '--sh[print export lines for a shell]' \
+                    '--fish[print set -gx lines for fish]' \
+                    '--force[overwrite an existing file]' \
+                    '--quiet[say nothing]'
+            fi
+            ;;
         *) _arguments $flags ;;
         esac
         ;;

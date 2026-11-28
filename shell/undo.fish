@@ -2,6 +2,11 @@
 # Source from ~/.config/fish/config.fish:
 #   source ~/.local/share/undo/undo.fish
 
+# Settings come from one file, ~/.config/undo/undo.conf, read through the
+# CLI; the inline defaults below are the fallback for an old CLI.
+if command -q undo
+    command undo config --fish 2>/dev/null | source
+end
 set -q UNDO_DATA_DIR; or set -g UNDO_DATA_DIR (set -q XDG_DATA_HOME; and echo $XDG_DATA_HOME; or echo $HOME/.local/share)/undo
 set -q UNDO_KEEP; or set -g UNDO_KEEP 30
 
@@ -33,6 +38,17 @@ set -q UNDO_IGNORE_FILE; or set -g UNDO_IGNORE_FILE (set -q XDG_CONFIG_HOME; and
 if not set -q UNDO_IGNORE; and test -r "$UNDO_IGNORE_FILE"
     set -l pats (command grep -vE '^[[:space:]]*(#|$)' $UNDO_IGNORE_FILE 2>/dev/null)
     test (count $pats) -gt 0; and set -gx UNDO_IGNORE (string join : $pats)
+end
+
+# capture_shell = on in the config: re-exec fish with the shim loaded, so
+# redirections the shell performs itself (`echo x > file`) are captured too.
+if test "$UNDO_CAPTURE_SHELL" = 1; and status is-interactive
+    if not string match -q "*$UNDO_LIB*" -- "$LD_PRELOAD"
+        set -l sep ""
+        test -n "$LD_PRELOAD"; and set sep ":"
+        set -gx LD_PRELOAD "$UNDO_LIB$sep$LD_PRELOAD"
+        exec fish
+    end
 end
 
 # lets `undo doctor` tell an inactive hook from a missing install

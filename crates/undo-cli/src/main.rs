@@ -15,6 +15,7 @@ use std::process::{Command, ExitCode};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use undo_core::checkpoint;
+use undo_core::conf;
 use undo_core::config;
 use undo_core::restore::{self, Direction, Options, Outcome};
 use undo_core::session::{self as sess, Meta, Session};
@@ -47,6 +48,8 @@ usage:
   undo unpin [id]         release it again
   undo undo <N>           revert the last N commands, newest first
   undo gc                 prune old, empty, and oversized sessions
+  undo config [path|init|check|edit] [--sh|--fish]
+                          show the settings, their file and where each came from
   undo purge              delete all stored sessions and backups
   undo doctor             check the install and run a live self-test
   undo uninstall [--purge]
@@ -132,6 +135,7 @@ fn main() -> ExitCode {
         "gc" => cmd_gc(args.get(1).map(String::as_str) == Some("--auto"), json),
         "purge" => cmd_purge(yes, opts.force),
         "doctor" => cmd_doctor(json),
+        "config" => cmd_config(&args[1..], json),
         "uninstall" => cmd_uninstall(yes, purge, opts.dry_run),
         "mcp" => mcp::serve(),
         "apply" => match args.get(1) {
@@ -1071,6 +1075,12 @@ fn cmd_purge(yes: bool, force: bool) -> i32 {
 // ---------------------------------------------------------------- run
 
 pub(crate) fn find_shim() -> Option<PathBuf> {
+    // `shim` in the settings file, or UNDO_LIB which overrides it
+    if let Ok(l) = conf::load() {
+        if let Some(p) = l.settings.shim {
+            return Some(p);
+        }
+    }
     if let Some(p) = env::var_os("UNDO_LIB") {
         if !p.is_empty() {
             return Some(PathBuf::from(p));
@@ -1122,8 +1132,10 @@ fn cmd_shell(args: &[String]) -> i32 {
         eprintln!("undo: libundo.so not found; set UNDO_LIB or make install");
         return 1;
     };
-    let shell = env::var("UNDO_SHELL")
+    let shell = conf::load()
         .ok()
+        .and_then(|l| l.settings.shell)
+        .or_else(|| env::var("UNDO_SHELL").ok())
         .or_else(|| env::var("SHELL").ok())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "bash".to_string());
@@ -1207,12 +1219,9 @@ fn cmd_shell(args: &[String]) -> i32 {
                 .arg("-i");
         }
     }
-    let code = cmd
-        .env("UNDO_LIB", &shim)
-        .env("UNDO_SHELL_DIR", &dir)
-        .status()
-        .map(|st| st.code().unwrap_or(1))
-        .unwrap_or(1);
+    cmd.env("UNDO_LIB", &shim).env("UNDO_SHELL_DIR", &dir);
+    conf_env(&mut cmd);
+    let code = cmd.status().map(|st| st.code().unwrap_or(1)).unwrap_or(1);
     let _ = fs::remove_dir_all(&dir);
     code
 }
@@ -1275,11 +1284,12 @@ fn cmd_run(args: &[String]) -> i32 {
         }
     };
 
-    let status = Command::new(&args[0])
-        .args(&args[1..])
+    let mut cmd = Command::new(&args[0]);
+    cmd.args(&args[1..])
         .env("UNDO_SESSION", &s.dir)
-        .env("LD_PRELOAD", preload(&shim))
-        .status();
+        .env("LD_PRELOAD", preload(&shim));
+    conf_env(&mut cmd);
+    let status = cmd.status();
     let _ = s.mark_done();
 
     let code = match status {
@@ -1473,6 +1483,294 @@ fn plural_files(n: usize) -> String {
     format!("{n} file{}", if n == 1 { "" } else { "s" })
 }
 
+// --------------------------------------------------------------- config
+
+/// One setting as text, the way `undo config` prints it.
+fn conf_value(s: &conf::Settings, key: &str) -> String {
+    let onoff = |b: bool| if b { "on" } else { "off" }.to_string();
+    match key {
+        "keep" => s.keep.to_string(),
+        "max_store" => human(s.max_store),
+        "max_bytes" => human(s.max_bytes),
+        "min_free" => human(s.min_free),
+        "max_session" => human(s.max_session()),
+        "data_dir" => s
+            .data_dir
+            .clone()
+            .unwrap_or_else(sess::data_dir)
+            .display()
+            .to_string(),
+        "ignore" => {
+            let ig = conf::ignore_patterns(s);
+            if ig.is_empty() {
+                "(nothing extra)".to_string()
+            } else {
+                ig.join(":")
+            }
+        }
+        "ignore_file" => s
+            .ignore_file
+            .clone()
+            .unwrap_or_else(|| conf::config_home().join("undo").join("ignore"))
+            .display()
+            .to_string(),
+        "default_ignore" => onoff(s.default_ignore),
+        "shim" => s
+            .shim
+            .clone()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "(searched for)".to_string()),
+        "shell" => s
+            .shell
+            .clone()
+            .unwrap_or_else(|| "(from $SHELL)".to_string()),
+        "capture_shell" => onoff(s.capture_shell),
+        _ => String::new(),
+    }
+}
+
+/// The variables a shell has to export before it arms the shim, so that one
+/// file is the only place settings are written. `fish` gets its own syntax
+/// because `export` is not a fish word.
+fn print_env(sh: bool) {
+    let mut pairs = conf::env_pairs(&conf::load().map(|l| l.settings).unwrap_or_default());
+    if !pairs.iter().any(|(k, _)| *k == "UNDO_LIB") {
+        if let Some(p) = find_shim() {
+            pairs.push(("UNDO_LIB", p.display().to_string()));
+        }
+    }
+    for (k, v) in pairs {
+        if sh {
+            println!("export {k}={}", conf::shell_quote(&v));
+        } else {
+            println!("set -gx {k} {}", conf::shell_quote(&v));
+        }
+    }
+}
+
+fn cmd_config(args: &[String], json: bool) -> i32 {
+    let has = |f: &str| args.iter().any(|a| a == f);
+    if has("--sh") || has("--fish") {
+        print_env(has("--sh"));
+        return 0;
+    }
+    match args.first().map(String::as_str) {
+        Some("path") => {
+            println!("{}", conf::path().display());
+            0
+        }
+        Some("init") => cmd_config_init(has("--force"), has("--quiet")),
+        Some("check") => cmd_config_check(json),
+        Some("edit") => cmd_config_edit(),
+        _ => cmd_config_show(json),
+    }
+}
+
+fn cmd_config_show(json: bool) -> i32 {
+    let loaded = match conf::load() {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("undo: {e}");
+            return 1;
+        }
+    };
+    let s = &loaded.settings;
+    if json {
+        let values = conf::KEYS
+            .iter()
+            .map(|k| {
+                let mut o = serde_json::json!({
+                    "value": conf_value(s, k),
+                    "origin": loaded.origin(k).to_string(),
+                });
+                if let Some(line) = loaded.line(k) {
+                    o["line"] = serde_json::json!(line);
+                }
+                (k.to_string(), o)
+            })
+            .collect::<serde_json::Map<_, _>>();
+        let v = serde_json::json!({
+            "path": loaded.path.display().to_string(),
+            "present": loaded.present,
+            "values": values,
+        });
+        println!("{v}");
+        return 0;
+    }
+    if loaded.present {
+        println!("settings from {}", loaded.path.display());
+    } else {
+        println!(
+            "settings from {} (not written yet: everything is a default)",
+            loaded.path.display()
+        );
+    }
+    let rows = conf::KEYS
+        .iter()
+        .map(|k| {
+            let mut origin = loaded.origin(*k).to_string();
+            if loaded.origin(*k) == conf::Origin::Env {
+                let i = conf::KEYS.iter().position(|x| x == k).unwrap_or(0);
+                origin = format!("env {}", conf::ENV[i]);
+            } else if let Some(line) = loaded.line(k) {
+                origin = format!("{origin} line {line}");
+            }
+            (*k, conf_value(s, k), origin)
+        })
+        .collect::<Vec<_>>();
+    let key_w = rows.iter().map(|(k, ..)| k.len()).max().unwrap_or(0);
+    let val_w = rows
+        .iter()
+        .map(|(_, v, _)| v.len())
+        .max()
+        .unwrap_or(0)
+        .min(44);
+    for (k, v, origin) in rows {
+        println!("  {k:<key_w$}  {v:<val_w$}  {origin}");
+    }
+    println!();
+    println!(
+        "edit {} to change them, `undo config init` writes the template",
+        loaded.path.display()
+    );
+    0
+}
+
+fn cmd_config_init(force: bool, quiet: bool) -> i32 {
+    let path = conf::path();
+    if path.exists() && !force {
+        if !quiet {
+            eprintln!(
+                "undo: {} already exists; nothing written (--force overwrites)",
+                path.display()
+            );
+            return 1;
+        }
+        return 0;
+    }
+    if let Some(dir) = path.parent() {
+        if let Err(e) = fs::create_dir_all(dir) {
+            eprintln!("undo: {}: {e}", dir.display());
+            return 1;
+        }
+    }
+    if let Err(e) = fs::write(&path, conf::TEMPLATE) {
+        eprintln!("undo: {}: {e}", path.display());
+        return 1;
+    }
+    let _ = fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o644));
+    if !quiet {
+        println!("wrote {}", path.display());
+        println!("every line is commented out, so nothing changed until you edit it");
+    }
+    0
+}
+
+fn cmd_config_check(json: bool) -> i32 {
+    let loaded = match conf::load() {
+        Ok(l) => l,
+        Err(e) => {
+            if json {
+                println!(
+                    "{}",
+                    serde_json::json!({"ok": false, "error": e.to_string()})
+                );
+            } else {
+                println!("FAIL {e}");
+            }
+            return 1;
+        }
+    };
+    let mut notes: Vec<String> = Vec::new();
+    if !loaded.present {
+        notes.push(format!(
+            "{} does not exist, all defaults",
+            loaded.path.display()
+        ));
+    }
+    if let Some(shim) = &loaded.settings.shim {
+        if !shim.exists() {
+            notes.push(format!("shim {} does not exist", shim.display()));
+        }
+    }
+    let ig_file = loaded
+        .settings
+        .ignore_file
+        .clone()
+        .unwrap_or_else(|| conf::config_home().join("undo").join("ignore"));
+    if loaded.settings.ignore.is_empty()
+        && loaded.settings.ignore_file.is_some()
+        && !ig_file.exists()
+    {
+        notes.push(format!("ignore_file {} does not exist", ig_file.display()));
+    }
+    let set = loaded.lines.len();
+    if json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "ok": true,
+                "path": loaded.path.display().to_string(),
+                "present": loaded.present,
+                "settings": set,
+                "notes": notes,
+            })
+        );
+        return 0;
+    }
+    println!(
+        "ok   {} ({} setting{} set)",
+        loaded.path.display(),
+        set,
+        if set == 1 { "" } else { "s" }
+    );
+    for n in notes {
+        println!("note {n}");
+    }
+    0
+}
+
+fn cmd_config_edit() -> i32 {
+    let path = conf::path();
+    if !path.exists() {
+        let rc = cmd_config_init(false, true);
+        if rc != 0 {
+            return rc;
+        }
+    }
+    let editor = env::var("VISUAL")
+        .or_else(|_| env::var("EDITOR"))
+        .unwrap_or_else(|_| String::new());
+    if editor.is_empty() {
+        eprintln!(
+            "undo: set VISUAL or EDITOR, or edit {} by hand",
+            path.display()
+        );
+        return 1;
+    }
+    let mut parts = editor.split_whitespace();
+    let Some(prog) = parts.next() else {
+        eprintln!("undo: VISUAL or EDITOR is empty");
+        return 1;
+    };
+    match Command::new(prog).args(parts).arg(&path).status() {
+        Ok(st) => st.code().unwrap_or(0),
+        Err(e) => {
+            eprintln!("undo: {prog}: {e}");
+            1
+        }
+    }
+}
+
+/// Puts the settings from the file into a child's environment, which is how
+/// a process that must decide inside `open()` ends up with them.
+pub(crate) fn conf_env(cmd: &mut Command) {
+    let s = conf::load().map(|l| l.settings).unwrap_or_default();
+    for (k, v) in conf::env_pairs(&s) {
+        cmd.env(k, v);
+    }
+}
+
 fn cmd_doctor(json: bool) -> i32 {
     let mut checks: Vec<(&'static str, String)> = Vec::new();
     let mut bad = 0;
@@ -1484,6 +1782,25 @@ fn cmd_doctor(json: bool) -> i32 {
         }
         Err(e) => {
             checks.push(("FAIL", format!("store {}: {e}", sess::data_dir().display())));
+            bad += 1;
+        }
+    }
+
+    match conf::load() {
+        Ok(l) if l.present => checks.push((
+            "ok",
+            format!(
+                "config {} ({} settings set)",
+                l.path.display(),
+                l.lines.len()
+            ),
+        )),
+        Ok(l) => checks.push((
+            "warn",
+            format!("config {} not written, all defaults", l.path.display()),
+        )),
+        Err(e) => {
+            checks.push(("FAIL", format!("config: {e}")));
             bad += 1;
         }
     }
