@@ -1,0 +1,127 @@
+name: release
+
+# Pushing a v* tag publishes a tarball per target plus its checksum, and then
+# installs the published one the way a user does -- `install.sh --version` --
+# so the download path is exercised against the real release and not only
+# against the file:// mirror in tests/release.sh.
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # A tag that does not match the version in Cargo.toml would publish
+  # undo-0.1.0-... under a v0.2.0 tag, and install.sh --version would then
+  # look for an asset that is not there. It is cheaper to refuse.
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: The tag is the version in Cargo.toml
+        run: |
+          ver=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
+          echo "Cargo.toml says $ver, the tag is $GITHUB_REF_NAME"
+          [ "$GITHUB_REF_NAME" = "v$ver" ] || {
+            echo "::error::the tag $GITHUB_REF_NAME does not match Cargo.toml $ver"
+            exit 1
+          }
+
+  gnu:
+    needs: check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build
+        run: cargo build --release --locked
+
+      - name: Smoke test
+        run: |
+          ./target/release/undo --version
+          ./target/release/undo config path
+
+      - name: Stage
+        run: sh packaging/dist.sh x86_64-unknown-linux-gnu --out dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: x86_64-unknown-linux-gnu
+          path: dist/undo-*.tar.gz*
+          if-no-files-found: error
+
+  gnu-aarch64:
+    needs: check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-unknown-linux-gnu
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Cross toolchain and qemu
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            gcc-aarch64-linux-gnu qemu-user-static
+
+      - name: Build
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+        run: cargo build --release --locked --target aarch64-unknown-linux-gnu
+
+      # Built is not the same as runs: the shim hooks setjmp-free code and a
+      # hand-written stat layout, both of which only a run can check.
+      - name: Smoke test under qemu
+        run: |
+          qemu-aarch64-static -L /usr/aarch64-linux-gnu \
+            ./target/aarch64-unknown-linux-gnu/release/undo --version
+
+      - name: Stage
+        run: sh packaging/dist.sh aarch64-unknown-linux-gnu --out dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: aarch64-unknown-linux-gnu
+          path: dist/undo-*.tar.gz*
+          if-no-files-found: error
+
+  publish:
+    needs: [gnu, gnu-aarch64]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Checksums
+        run: |
+          cd dist
+          sha256sum undo-*.tar.gz >SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/* \
+            --title "$GITHUB_REF_NAME" --generate-notes --verify-tag
+
+      # The one step that proves the release is installable: download it back
+      # from the release, check the checksum, unpack, install, run.
+      - name: Install the published release the way a user does
+        run: |
+          ./install.sh --version "$GITHUB_REF_NAME" --prefix /tmp/rel
+          /tmp/rel/bin/undo --version
+          /tmp/rel/bin/undo config path
+          /tmp/rel/bin/undo doctor | head -5

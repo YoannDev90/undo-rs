@@ -13,9 +13,17 @@ UNDO_C_SHIM=/path/to/undo/shim/undo_shim.c \
   sh tests/differential.sh   # journal parity with the C shim; skips if absent
 ```
 
-`make test` runs the unit tests, a debug build, and `tests/e2e.sh`.
-`tests/e2e.sh` honours `UNDO_BIN` and `UNDO_LIB`, so CI points it at the
-release artifacts.
+`make test` runs the unit tests, a debug build, `tests/e2e.sh` and
+`tests/release.sh`. `tests/e2e.sh` honours `UNDO_BIN` and `UNDO_LIB`, so CI
+points it at the release artifacts.
+
+`tests/release.sh` stages a tarball with `packaging/dist.sh` and installs it
+back through `install.sh --version` over a `file://` base, so the release
+path is covered without a network. Pushing a `v*` tag runs
+`.github/workflows/release.yml`, which refuses a tag that is not the version
+in `Cargo.toml`, builds each target, and finishes by installing the
+published release the way a user would. A release needs no changelog file:
+`gh` generates the notes from the commits.
 
 ## Layout
 
@@ -26,8 +34,11 @@ release artifacts.
   calls, writes backups and journal lines.
 - `shell/` — bash, zsh and fish hooks. They arm `LD_PRELOAD` and
   `UNDO_SESSION` around each command.
-- `tests/` — `e2e.sh` (behaviour) and `differential.sh` (byte parity with the
-  C implementation).
+- `tests/` — `e2e.sh` (behaviour), `differential.sh` (byte parity with the
+  C implementation), `release.sh` (the tarball/download/install path).
+- `packaging/dist.sh` — stages one release tarball from `target/<triple>/release/`.
+- `install.sh` — the source of truth for what an install contains and for the
+  manifest `undo uninstall` reads; `--version <tag>` downloads a release.
 
 ## Rules for the shim
 

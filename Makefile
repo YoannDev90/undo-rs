@@ -1,8 +1,9 @@
+TARGET ?= $(shell rustc -vV | sed -n 's/^host: //p')
 PREFIX ?= $(HOME)/.local
 DESTDIR ?=
 CARGO ?= cargo
 
-.PHONY: all build test e2e differential completions install uninstall clean
+.PHONY: all build test e2e differential completions dist release-test install uninstall clean
 
 all: build
 
@@ -17,6 +18,7 @@ test:
 	$(CARGO) test
 	$(CARGO) build
 	bash tests/e2e.sh
+	bash tests/release.sh
 
 # Journal parity with the C original. Needs its shim: point UNDO_C_SHIM at a
 # checkout's shim/undo_shim.c, otherwise the script says so and skips.
@@ -27,6 +29,18 @@ e2e: build
 	UNDO_BIN=$(CURDIR)/target/release/undo \
 	UNDO_LIB=$(CURDIR)/target/release/libundo.so \
 	bash tests/e2e.sh
+
+# A release tarball for the host, with the checksum install.sh --version
+# checks. For another target, build it and call packaging/dist.sh yourself.
+dist: build
+	sh packaging/dist.sh $(TARGET) \
+		--bin target/release/undo --lib target/release/libundo.so
+
+# The whole release path offline: stage, download over file://, install.
+release-test: build
+	UNDO_BIN=$(CURDIR)/target/release/undo \
+	UNDO_LIB=$(CURDIR)/target/release/libundo.so \
+	bash tests/release.sh
 
 # install.sh is the source of truth: it also writes the manifest that
 # `undo uninstall` reads.

@@ -37,6 +37,14 @@ jobs:
       - name: Differential
         run: sh tests/differential.sh
 
+      # The release path, offline: stage a tarball, install it back from a
+      # file:// base, uninstall it, and check the two refusals.
+      - name: Release tarball
+        run: |
+          UNDO_BIN="$PWD/target/release/undo" \
+          UNDO_LIB="$PWD/target/release/libundo.so" \
+          bash tests/release.sh
+
   # The differential test is the one guard on journal parity with the C
   # original, and it used to skip everywhere: the shim it compares against was
   # never fetched, so a "skip" line looked like a pass. The upstream commit is

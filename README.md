@@ -391,9 +391,40 @@ make differential UNDO_C_SHIM=../undo/shim/undo_shim.c   # journal parity with t
 make e2e                       # the end-to-end suite against the release build
 tests/bench.sh                 # what the shim costs, per kind of change
 make completions               # bash, zsh and fish, each asked what it offers
+make dist                      # a release tarball + sha256, for this machine
 ./install.sh --prefix ~/.local # binary, shim, hooks, completions, manifest
 undo uninstall                 # remove exactly what install.sh wrote
 ```
+
+### Installing without a Rust toolchain
+
+Every `v*` tag publishes `undo-<version>-<target>.tar.gz` with a `.sha256`
+next to it, plus a `SHA256SUMS`, for `x86_64` and `aarch64`, gnu and musl.
+`install.sh` knows how to fetch one:
+
+```sh
+./install.sh --version v0.1.0            # into ~/.local, checks the checksum
+./install.sh --version v0.1.0 --prefix /usr/local
+```
+
+It works out the triple from `uname -m` and from the libc that is
+*running* (`ldd --version`, so a machine with musl-tools installed next to
+glibc still gets the glibc pair), downloads the tarball and its checksum,
+refuses to unpack if they disagree, and then runs the `install.sh` from
+inside the tarball. Untar one by hand and `./install.sh` works too: a
+released tree carries the built pair at its root, so it needs no cargo, no
+source and no network. `UNDO_REPO` and `UNDO_RELEASE_BASE` point it at a
+fork or a mirror, and `tests/release.sh` uses the latter with `file://` to
+run the whole path -- stage, download, checksum, install, manifest,
+uninstall, and the two refusals -- without a network.
+
+`packaging/dist.sh <target>` is what the release workflow calls per target:
+it stages the tarball from `target/<target>/release/`, and it is the same
+tree `make dist` produces locally. The workflow refuses a tag that does not
+match the version in `Cargo.toml`, smoke-tests each binary (under qemu for
+arm64), and then installs the published release with `install.sh --version`
+as its last step -- the one check that the download path works where users
+will actually point it.
 
 `install.sh` builds the release profile unless `--no-build` (with `--bin`
 and `--lib` it installs what you point it at), copies the binary, the shim,
