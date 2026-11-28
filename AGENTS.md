@@ -104,6 +104,11 @@ Everything in `crates/undo-shim` runs inside someone else's libc call:
   by sourcing it and calling `_undo` with `COMP_WORDS`/`COMP_CWORD` set; zsh
   and fish are not installed on the runner, so they are kept simple on
   purpose.
+- `tests/bench.sh` measures the shim per kind of change (create, overwrite,
+  unlink) by compiling a small C loop and running it plainly and armed. Keep
+  the numbers in the README honest by re-running it rather than quoting the
+  existing table: the overhead is syscall-bound, so it depends on the
+  filesystem (`BENCH_DIR` picks one) and on the container's I/O.
 - MCP: `undo_run` streams the child's output as
   `notifications/progress` when the client sends a `progressToken`, and a
   mutating tool call emits `notifications/resources/updated` for whatever

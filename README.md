@@ -259,6 +259,35 @@ backup.
 Same platform support as the original: Linux, glibc or musl, amd64 and arm64.
 macOS is out because SIP strips injection into system binaries.
 
+### What it costs
+
+`tests/bench.sh` runs three loops plainly and then with the shim armed the
+way the hook arms it. On this container's overlayfs, 400 iterations each:
+
+| mode      | plain   | armed   | delta    | journal lines |
+|-----------|---------|---------|----------|---------------|
+| create    | 59.1 µs | 57.7 µs | -1.4 µs  | 400           |
+| overwrite | 17.6 µs | 205.4 µs| +187.8 µs| 400           |
+| unlink    | 18.3 µs | 63.7 µs | +45.4 µs | 400           |
+
+Intercepting a call is free, and creating a file costs one appended journal
+line that vanishes in the noise. What costs is the backup, and it costs
+exactly what a backup costs: an overwrite copies the old content into the
+store (open twice, read, write, hash, `fchmod`/`futimens`/`fchown`, xattrs,
+rename, link) and a removal is a hardlink. Around twenty syscalls either
+way, which is ~190 µs on an overlay and a few µs on ext4 — per *change*,
+not per byte: 4 KiB and 512 KiB cost the same order of magnitude, because
+the file is copied once in 64 KiB reads.
+
+Two ways to cut that were considered and dropped. Caching the working
+directory to save the `getcwd` on relative paths is a per-thread cache of
+process-wide state: one thread in `chdir`, or a `chdir` performed by a raw
+syscall inside a library, and every later path in the session is wrong, in
+a tool whose whole job is to name paths correctly. Batching the budget
+file's `flock`+`pread`+`pwrite` would weaken the byte cap that stops a
+runaway `cp` from filling the disk, which is the one thing the shim must
+not get wrong.
+
 ## Build, test, install
 
 ```sh
@@ -266,6 +295,7 @@ cargo build --release          # target/release/{undo,libundo.so}
 cargo test                     # unit tests
 make test                      # unit tests + tests/e2e.sh against a temp store
 make e2e                       # the end-to-end suite against the release build
+tests/bench.sh                 # what the shim costs, per kind of change
 ./install.sh --prefix ~/.local # binary, shim, hooks, completions, manifest
 undo uninstall                 # remove exactly what install.sh wrote
 ```
