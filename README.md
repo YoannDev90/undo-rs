@@ -33,13 +33,14 @@ Working, and tested against real filesystem operations:
 | Operation | Captured | Reverted |
 | --- | --- | --- |
 | `unlink`, `unlinkat`, `remove` | hardlink or reflink backup | relinked |
-| `rmdir`, `unlinkat(AT_REMOVEDIR)` | mode recorded | directory recreated |
-| `open(O_WRONLY/O_RDWR)`, `creat`, `fopen("w")` | copy or reflink of the old bytes | swapped back |
+| `rmdir`, `unlinkat(AT_REMOVEDIR)` | mode and both directory ACLs | directory recreated with its ACLs |
+| `open(O_WRONLY/O_RDWR)`, `creat`, `fopen("w")` | copy or reflink of the old bytes, holes kept | swapped back |
 | `open(O_CREAT)` on a missing path | path recorded | removed |
 | `rename`, `renameat`, `renameat2` | old name, new name, clobbered target | moved back |
 | `renameat2(RENAME_EXCHANGE)` | both names | swapped back |
-| `truncate`, `truncate64`, `ftruncate`, `ftruncate64` | copy or reflink | restored |
-| `mkdir`, `mkdirat`, `symlink`, `symlinkat`, `link`, `linkat` | path recorded | removed |
+| `truncate`, `truncate64`, `ftruncate`, `ftruncate64` | copy or reflink, holes kept | restored |
+| `fallocate(PUNCH_HOLE, ZERO_RANGE, COLLAPSE_RANGE, INSERT_RANGE)` | copy or reflink | restored |
+| `mkdir`, `mkdirat`, `symlink`, `symlinkat`, `link`, `linkat` | path, inherited ACLs recorded | removed |
 | `chmod`, `fchmod`, `fchmodat` | old mode | mode restored |
 | `chown`, `lchown`, `fchown`, `fchownat` | old uid:gid | owner restored |
 | `utimensat`, `utimes`, `utime`, `futimens` | old and new atime/mtime | times restored |
@@ -60,7 +61,9 @@ A full undo or redo that is interrupted resumes where it stopped: the next
 run picks up at the change after the one that was in flight, and `gc` leaves
 half-replayed sessions alone. `undo list` and `undo log` are served from a
 small index at the store root, so a store with hundreds of sessions stays a
-directory scan instead of a journal parse per session.
+directory scan instead of a journal parse per session. Backups copy a file
+extent by extent, so a sparse file comes back sparse, and a directory
+recreated by undo gets its POSIX ACLs back.
 
 Not ported (yet): `upgrade`, `uninstall`, the install script, completions,
 packaging, and the website. None of them are interesting for a port; see
@@ -167,6 +170,25 @@ a file is truncated rather than deleted. Attribute values are read with a
 sized `getxattr` first, so an 8 KiB cap costs nothing on the common case and
 a value too large is reported rather than silently dropped.
 
+**ACLs.** `chmod` cannot lose the named entries of an access ACL, and the
+mode it records is the mask, so the mode is already an exact record of what
+`chmod` changed. A directory has no content to copy, though: recreating one
+from its mode alone drops an access ACL inherited from the parent's default
+ACL. `mkdir` and `rmdir` therefore read `system.posix_acl_access` and
+`system.posix_acl_default` and write them as ordinary `xattr` entries after
+the `mkdir` line and before the `rmdir` line. Keeping the original's op set
+means the Go implementation replays our journals unchanged, and the ordering
+makes reverse replay remove the ACL before the rmdir and redo set it after
+the mkdir.
+
+**Sparse files.** A backup taken by copy asks `SEEK_DATA`/`SEEK_HOLE` for the
+source's extents, so a mostly-empty file costs only its real blocks and undo
+gives the holes back instead of a fully allocated copy of zeros.
+`fallocate` with `PUNCH_HOLE`, `ZERO_RANGE`, `COLLAPSE_RANGE` or
+`INSERT_RANGE` deletes or moves data without a `write` or `truncate` to hang
+it on, so it is captured as a `mod`: the file is saved first, then swapped
+back. Plain allocation changes no content and is left alone.
+
 **`undo diff` does not shell out.** A small LCS-based unified diff renderer
 lives in `crates/undo-cli/src/diff.rs`, so `undo diff` works on a machine
 with no `diff(1)`, and handles non-UTF-8 content by replacing invalid bytes
@@ -177,8 +199,11 @@ rather than refusing.
 `LD_PRELOAD` only reaches dynamically linked programs that go through libc.
 Not covered: static binaries and raw-syscall programs (Go binaries), `sudo`
 and setuid programs, writes through a descriptor opened before the session,
-`mmap` writes, POSIX ACLs (`system.posix_acl_*`, still stored as opaque
-blobs), and anything run outside the hooked shell (use `undo run` there). This is a safety net, not a backup.
+and `mmap` writes. A `fallocate` punch is undone by swapping in a whole
+backup, so it copies the file (reflinked where the filesystem can) rather
+than only the punched range. And anything run outside the hooked shell is
+not captured at all (use `undo run` there). This is a safety net, not a
+backup.
 
 Same platform support as the original: Linux, glibc or musl, amd64 and arm64.
 macOS is out because SIP strips injection into system binaries.
@@ -205,7 +230,10 @@ an unknown tool, and checkpoint/restore through the server. It also
 simulates a crash mid-undo and checks that the next `undo` resumes at the
 right change, plus `gc` keeping a session with a progress record. It also
 checks the `list`/`log` index: written, left alone when warm, rebuilt when
-missing or corrupt, and bypassed for flags like `undone`.
+missing or corrupt, and bypassed for flags like `undone`. The last block
+covers ACLs on `mkdir`/`rmdir` (restored through undo and redo) and a
+`fallocate` punch hole, checking that the data comes back and the file is
+sparse again.
 
 Then add the hook for your shell and open a new terminal:
 
@@ -285,10 +313,17 @@ the power-loss side: the record is not fsync'd, and the entry that was in
 flight is assumed to have landed rather than verified. Per-op state checks,
 or a recorded hash for `mod` and `exchange`, would close that window.
 
-**4. ACLs and sparse holes.** Ownership, timestamps and xattrs are covered
-now; POSIX ACLs (`system.posix_acl_access`) need a small encoder rather than
-a byte blob, and `fallocate`/`FALLOC_FL_PUNCH_HOLE` needs a hole map to
-restore sparseness. Both are the same shape as the ops already there.
+**4. ACLs and sparse holes.** In, without a new op. A directory only has a
+mode in the original's journal, so `mkdir` and `rmdir` record the two ACLs a
+directory can carry as `xattr` entries around the op; changing an ACL with
+`setfacl` was already covered, and `chmod` cannot lose named entries because
+the mode it records is the mask. Backups are copied extent by extent
+(`SEEK_DATA`/`SEEK_HOLE`), so a sparse file stays sparse through an undo, and
+`fallocate` with `PUNCH_HOLE`, `ZERO_RANGE`, `COLLAPSE_RANGE` or
+`INSERT_RANGE` is captured as a `mod`. What is left is the range-level
+version: a punch in a 4 GiB file saves the whole file (reflinked where
+possible), where a hole map would save only the punched range and needs an
+op the original never wrote.
 
 **5. Named checkpoints.** In: `undo checkpoint <name> [id]` writes the
 session id into `checkpoints/<name>`, `undo restore <name>` undoes that

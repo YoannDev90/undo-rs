@@ -402,10 +402,105 @@ fn backup_name(dir: &[u8], out: &mut [u8; PMAX]) -> bool {
     join(dir, &suffix[..i], out).is_some()
 }
 
+/// Reads and writes the whole file. Used when the filesystem cannot report
+/// extents.
+fn copy_plain(in_fd: c_int, out_fd: c_int) -> bool {
+    unsafe {
+        if libc::ftruncate(out_fd, 0) != 0
+            || libc::lseek(in_fd, 0, libc::SEEK_SET) < 0
+            || libc::lseek(out_fd, 0, libc::SEEK_SET) < 0
+        {
+            return false;
+        }
+    }
+    let mut buf = [0u8; 1 << 16];
+    loop {
+        let n = unsafe { libc::read(in_fd, buf.as_mut_ptr() as *mut c_void, buf.len()) };
+        if n < 0 {
+            return false;
+        }
+        if n == 0 {
+            return true;
+        }
+        let mut off = 0usize;
+        while off < n as usize {
+            let w = unsafe {
+                libc::write(
+                    out_fd,
+                    buf[off..].as_ptr() as *const c_void,
+                    n as usize - off,
+                )
+            };
+            if w <= 0 {
+                return false;
+            }
+            off += w as usize;
+        }
+    }
+}
+
+/// Copies only the data extents, so a sparse source produces a sparse backup
+/// and undo gives the holes back instead of materialising zeros. Returns
+/// `None` when the filesystem does not implement `SEEK_DATA`.
+fn copy_sparse(in_fd: c_int, out_fd: c_int) -> Option<bool> {
+    let mut st: libc::stat = unsafe { core::mem::zeroed() };
+    if unsafe { libc::fstat(in_fd, &mut st) } != 0 {
+        return None;
+    }
+    let size = st.st_size;
+    if size > 0 {
+        let probe = unsafe { libc::lseek(in_fd, 0, libc::SEEK_DATA) };
+        if probe < 0 && unsafe { *libc::__errno_location() } != libc::ENXIO {
+            return None;
+        }
+    }
+    if unsafe { libc::ftruncate(out_fd, size) } != 0 {
+        return Some(false);
+    }
+    let mut buf = [0u8; 1 << 16];
+    let mut pos: libc::off_t = 0;
+    while pos < size {
+        let data = unsafe { libc::lseek(in_fd, pos, libc::SEEK_DATA) };
+        if data < 0 {
+            return Some(unsafe { *libc::__errno_location() } == libc::ENXIO);
+        }
+        let hole = unsafe { libc::lseek(in_fd, data, libc::SEEK_HOLE) };
+        if hole < 0 {
+            return Some(false);
+        }
+        let mut off = data;
+        while off < hole {
+            let want = core::cmp::min(hole - off, buf.len() as libc::off_t) as usize;
+            let n = unsafe { libc::pread(in_fd, buf.as_mut_ptr() as *mut c_void, want, off) };
+            if n <= 0 {
+                return Some(false);
+            }
+            let mut done = 0isize;
+            while done < n {
+                let w = unsafe {
+                    libc::pwrite(
+                        out_fd,
+                        buf[done as usize..].as_ptr() as *const c_void,
+                        (n - done) as usize,
+                        off + done as libc::off_t,
+                    )
+                };
+                if w <= 0 {
+                    return Some(false);
+                }
+                done += w;
+            }
+            off += n as libc::off_t;
+        }
+        pos = hole;
+    }
+    Some(true)
+}
+
 /// Copies src to dst, asking the kernel for a reflink first. On btrfs and
 /// xfs that makes the backup cost no data blocks, so an in-place overwrite
 /// becomes as cheap to undo as a delete. Everywhere else it falls back to a
-/// plain copy.
+/// copy that keeps the source's holes.
 fn copy_file(src: &[u8; PMAX], dst: &[u8; PMAX]) -> bool {
     let Some(real_open) = crate::real_sym!(
         b"open\0",
@@ -446,36 +541,7 @@ fn copy_file(src: &[u8; PMAX], dst: &[u8; PMAX]) -> bool {
 
     let mut ok = unsafe { libc::ioctl(out_fd, FICLONE, in_fd) } == 0;
     if !ok {
-        ok = true;
-        let mut buf = [0u8; 1 << 16];
-        loop {
-            let n = unsafe { libc::read(in_fd, buf.as_mut_ptr() as *mut c_void, buf.len()) };
-            if n < 0 {
-                ok = false;
-                break;
-            }
-            if n == 0 {
-                break;
-            }
-            let mut off = 0usize;
-            while off < n as usize {
-                let w = unsafe {
-                    libc::write(
-                        out_fd,
-                        buf[off..].as_ptr() as *const c_void,
-                        n as usize - off,
-                    )
-                };
-                if w <= 0 {
-                    ok = false;
-                    break;
-                }
-                off += w as usize;
-            }
-            if !ok {
-                break;
-            }
-        }
+        ok = copy_sparse(in_fd, out_fd).unwrap_or_else(|| copy_plain(in_fd, out_fd));
     }
 
     // the copy has its own inode, so attributes have to come along

@@ -59,3 +59,12 @@ Everything in `crates/undo-shim` runs inside someone else's libc call:
   are validated against the journal's mtime+size and the `data/` mtime, and
   everything else (`undone`, `pinned`, `done`, `degraded`) is read from disk
   on each listing. Treat a read failure or a malformed line as a miss.
+- A directory's ACLs are journaled as `xattr` entries, not as new `mkdir`/
+  `rmdir` fields: after the `mkdir` line and before the `rmdir` line, which
+  is what makes reverse replay remove the ACL before the rmdir and redo set
+  it after the mkdir. `journal_acls`/`save_dir_acls` in the shim own that
+  ordering; do not "simplify" it into one line.
+- File backups are copied extent by extent so holes survive. `copy_plain` is
+  the fallback for filesystems that answer `EINVAL` to `SEEK_DATA`; keep it.
+  `fallocate` with a destructive mode is captured as `mod`, because the
+  replayer has no range op.

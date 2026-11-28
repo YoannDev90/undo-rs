@@ -21,7 +21,7 @@ mod sys;
 use core::ffi::{c_char, c_int, c_void};
 use libc::{mode_t, off_t};
 
-use store::{ignored, jwrite, mod_seen, save_file};
+use store::{XKind, ignored, jwrite, mod_seen, save_file, save_xattr};
 use sys::{AT_FDCWD, PMAX, Reentry, abs_path, armed, cbytes, errno, fd_path, fmt_octal};
 
 type OpenAtFn = unsafe extern "C" fn(c_int, *const c_char, c_int, ...) -> c_int;
@@ -166,15 +166,24 @@ pub unsafe extern "C" fn unlinkat(dirfd: c_int, path: *const c_char, flags: c_in
     let mut mode = [0u8; 8];
     let mut mlen = 0;
     let mut kind = Kind::Skip;
+    let mut acls: Option<DirAcls> = None;
     if flags & libc::AT_REMOVEDIR != 0 {
         mlen = rmdir_pre(dirfd, path, &mut abs, &mut mode);
+        if mlen > 0 {
+            acls = Some(save_dir_acls(&abs));
+        }
     } else {
         kind = unlink_pre(dirfd, path, &mut abs, &mut bak, &mut lnk);
     }
     let rc = real(dirfd, path, flags);
     if flags & libc::AT_REMOVEDIR != 0 {
         if rc == 0 && mlen > 0 {
+            if let Some(a) = &acls {
+                journal_acls(&abs, a, false);
+            }
             jwrite(b"rmdir", &[cbytes(&abs), &mode[..mlen]]);
+        } else if let Some(a) = &acls {
+            drop_dir_acls(a);
         }
     } else {
         unlink_post(rc, &abs, &bak, &lnk, kind);
@@ -195,9 +204,19 @@ pub unsafe extern "C" fn rmdir(path: *const c_char) -> c_int {
     let mut abs = [0u8; PMAX];
     let mut mode = [0u8; 8];
     let mlen = rmdir_pre(AT_FDCWD, path, &mut abs, &mut mode);
+    let acls = if mlen > 0 {
+        Some(save_dir_acls(&abs))
+    } else {
+        None
+    };
     let rc = real(path);
     if rc == 0 && mlen > 0 {
+        if let Some(a) = &acls {
+            journal_acls(&abs, a, false);
+        }
         jwrite(b"rmdir", &[cbytes(&abs), &mode[..mlen]]);
+    } else if let Some(a) = &acls {
+        drop_dir_acls(a);
     }
     rc
 }
@@ -365,12 +384,84 @@ fn journal_created(dirfd: c_int, path: *const c_char) {
     }
 }
 
+// ------------------------------------------------------ directory ACLs
+
+const ACL_ACCESS: &[u8] = b"system.posix_acl_access";
+const ACL_ACCESS_C: &[u8] = b"system.posix_acl_access\0";
+const ACL_DEFAULT: &[u8] = b"system.posix_acl_default";
+const ACL_DEFAULT_C: &[u8] = b"system.posix_acl_default\0";
+
+/// The two ACLs a directory can carry, saved as xattr backups. `chmod`
+/// cannot lose named entries, but recreating a directory from its mode can.
+struct DirAcls {
+    access: [u8; PMAX],
+    access_saved: bool,
+    default: [u8; PMAX],
+    default_saved: bool,
+}
+
+fn save_dir_acls(abs: &[u8; PMAX]) -> DirAcls {
+    let mut a = DirAcls {
+        access: [0u8; PMAX],
+        access_saved: false,
+        default: [0u8; PMAX],
+        default_saved: false,
+    };
+    a.access_saved = save_xattr(
+        abs,
+        ACL_ACCESS_C.as_ptr() as *const c_char,
+        false,
+        &mut a.access,
+    ) == XKind::Saved;
+    a.default_saved = save_xattr(
+        abs,
+        ACL_DEFAULT_C.as_ptr() as *const c_char,
+        false,
+        &mut a.default,
+    ) == XKind::Saved;
+    a
+}
+
+fn drop_dir_acls(a: &DirAcls) {
+    let slots = [(&a.access, a.access_saved), (&a.default, a.default_saved)];
+    for (bak, saved) in slots {
+        if saved {
+            unsafe { libc::unlink(bak.as_ptr() as *const c_char) };
+        }
+    }
+}
+
+fn journal_acls(abs: &[u8; PMAX], a: &DirAcls, added: bool) {
+    let slots = [
+        (&a.access, a.access_saved, ACL_ACCESS),
+        (&a.default, a.default_saved, ACL_DEFAULT),
+    ];
+    for (bak, saved, name) in slots {
+        if !saved {
+            continue;
+        }
+        if added {
+            jwrite(b"xattr", &[cbytes(abs), name, b"-", cbytes(bak)]);
+        } else {
+            jwrite(b"xattr", &[cbytes(abs), name, cbytes(bak), b"-"]);
+        }
+    }
+}
+
 /// A directory is undone with rmdir, not unlink, so it gets its own op the
 /// way the C shim does it.
+///
+/// An ACL survives as two `xattr` entries rather than as new op fields: a
+/// directory recreated from its mode alone would otherwise lose an access
+/// ACL inherited from the parent's default ACL. Writing them after the
+/// `mkdir` line makes reverse replay remove the ACL before the rmdir and
+/// redo set it after the mkdir.
 fn journal_dir_created(dirfd: c_int, path: *const c_char) {
     let mut abs = [0u8; PMAX];
     if abs_path(dirfd, path, &mut abs).is_some() && !ignored(cbytes(&abs)) {
         jwrite(b"mkdir", &[cbytes(&abs)]);
+        let acls = save_dir_acls(&abs);
+        journal_acls(&abs, &acls, true);
     }
 }
 
@@ -601,7 +692,7 @@ pub unsafe extern "C" fn fchmod(fd: c_int, mode: mode_t) -> c_int {
 
 // ----------------------------------------------------------- truncate
 
-fn backup_for_truncate(abs: &[u8; PMAX], bak: &mut [u8; PMAX], dir: &[u8]) -> bool {
+fn backup_for_mod(abs: &[u8; PMAX], bak: &mut [u8; PMAX], dir: &[u8]) -> bool {
     let Some(st) = lstat(abs) else { return false };
     if !is_reg(&st) || ignored(cbytes(abs)) || mod_seen(cbytes(abs), dir) {
         return false;
@@ -627,7 +718,7 @@ pub unsafe extern "C" fn truncate(path: *const c_char, length: off_t) -> c_int {
     let mut have = false;
     if let Some(dir) = sys::session_dir() {
         if abs_path(AT_FDCWD, path, &mut abs).is_some() {
-            have = backup_for_truncate(&abs, &mut bak, dir);
+            have = backup_for_mod(&abs, &mut bak, dir);
         }
     }
     let rc = real(path, length);
@@ -659,7 +750,7 @@ pub unsafe extern "C" fn ftruncate(fd: c_int, length: off_t) -> c_int {
     let mut have = false;
     if let Some(dir) = sys::session_dir() {
         if fd_path(fd, &mut abs).is_some() {
-            have = backup_for_truncate(&abs, &mut bak, dir);
+            have = backup_for_mod(&abs, &mut bak, dir);
         }
     }
     let rc = real(fd, length);
@@ -674,6 +765,54 @@ pub unsafe extern "C" fn ftruncate(fd: c_int, length: off_t) -> c_int {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ftruncate64(fd: c_int, length: i64) -> c_int {
     ftruncate(fd, length as off_t)
+}
+
+// ---------------------------------------------------------- fallocate
+
+/// `fallocate` deletes data with `PUNCH_HOLE` and `ZERO_RANGE`, and moves it
+/// with `COLLAPSE_RANGE` and `INSERT_RANGE`; all four need the same backup a
+/// write open gets. Plain allocation changes no content and is left alone.
+fn fallocate_destructive(mode: c_int) -> bool {
+    mode & (libc::FALLOC_FL_PUNCH_HOLE
+        | libc::FALLOC_FL_ZERO_RANGE
+        | libc::FALLOC_FL_COLLAPSE_RANGE
+        | libc::FALLOC_FL_INSERT_RANGE)
+        != 0
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fallocate(fd: c_int, mode: c_int, offset: off_t, len: off_t) -> c_int {
+    let real = real!(
+        b"fallocate\0",
+        unsafe extern "C" fn(c_int, c_int, off_t, off_t) -> c_int
+    );
+    if !armed() || !fallocate_destructive(mode) {
+        return real(fd, mode, offset, len);
+    }
+    let _g = match Reentry::acquire() {
+        Some(g) => g,
+        None => return real(fd, mode, offset, len),
+    };
+    let mut abs = [0u8; PMAX];
+    let mut bak = [0u8; PMAX];
+    let mut have = false;
+    if let Some(dir) = sys::session_dir() {
+        if fd_path(fd, &mut abs).is_some() {
+            have = backup_for_mod(&abs, &mut bak, dir);
+        }
+    }
+    let rc = real(fd, mode, offset, len);
+    if rc == 0 && have {
+        jwrite(b"mod", &[cbytes(&abs), cbytes(&bak)]);
+    } else if have {
+        libc::unlink(bak.as_ptr() as *const c_char);
+    }
+    rc
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fallocate64(fd: c_int, mode: c_int, offset: i64, len: i64) -> c_int {
+    fallocate(fd, mode, offset as off_t, len as off_t)
 }
 
 // --------------------------------------------------------------- open

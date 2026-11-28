@@ -443,6 +443,87 @@ printf 'junk\n' >"$store/index"
 [[ $("$bin" list | head -1) == u* ]] && ok "a flag change bypasses the cached fields" || no "a flag change bypasses the cached fields"
 export UNDO_DATA_DIR=$old_store
 
+echo "== acls and holes =="
+old_store=$UNDO_DATA_DIR
+export UNDO_DATA_DIR=$work/acl-store
+acl_set() {
+    python3 - "$1" <<'PY'
+import os, struct, sys
+blob = struct.pack("<I", 2)
+for tag, perm, uid in [(1, 7, 0xFFFFFFFF), (2, 4, 65534), (4, 5, 0xFFFFFFFF), (0x10, 5, 0xFFFFFFFF), (0x20, 0, 0xFFFFFFFF)]:
+    blob += struct.pack("<HHI", tag, perm, uid)
+os.setxattr(sys.argv[1], "system.posix_acl_access", blob)
+os.setxattr(sys.argv[1], "system.posix_acl_default", blob)
+PY
+}
+acl_ok() {
+    python3 - "$1" <<'PY'
+import os, struct, sys
+p = sys.argv[1]
+blob = struct.pack("<I", 2)
+for tag, perm, uid in [(1, 7, 0xFFFFFFFF), (2, 4, 65534), (4, 5, 0xFFFFFFFF), (0x10, 5, 0xFFFFFFFF), (0x20, 0, 0xFFFFFFFF)]:
+    blob += struct.pack("<HHI", tag, perm, uid)
+ok = os.getxattr(p, "system.posix_acl_access") == blob and os.getxattr(p, "system.posix_acl_default") == blob
+sys.exit(0 if ok else 1)
+PY
+}
+sparse_make() {
+    python3 - "$1" <<'PY'
+import sys
+MI = 1 << 20
+with open(sys.argv[1], "wb") as h:
+    h.write(b"A" * 4096)
+    h.seek(MI - 4096)
+    h.write(b"B" * 4096)
+PY
+}
+cat >"$work/punch.py" <<'PY'
+import ctypes, os
+libc = ctypes.CDLL("libc.so.6", use_errno=True)
+fd = os.open("f", os.O_RDWR)
+assert libc.fallocate(fd, 0x03, 0, 65536) == 0, ctypes.get_errno()
+os.close(fd)
+PY
+
+c=$(fresh)
+mkdir "$c/d"
+acl_set "$c/d"
+run "$c" 'rmdir d'
+undo "$c"
+[[ -d $c/d ]] && ok "rmdir undo recreates the directory" || no "rmdir undo recreates the directory"
+acl_ok "$c/d" && ok "rmdir undo restores access and default ACLs" || no "rmdir undo restores access and default ACLs"
+
+c=$(fresh)
+mkdir "$c/p"
+acl_set "$c/p"
+run "$c" 'mkdir p/sub'
+acl_ok "$c/p/sub" && ok "mkdir records the inherited ACLs" || no "mkdir records the inherited ACLs"
+python3 -c 'import os,sys; os.removexattr(sys.argv[1], "system.posix_acl_default")' "$c/p"
+undo "$c"
+redo "$c"
+[[ -d $c/p/sub ]] && acl_ok "$c/p/sub" && ok "redo gives the directory its ACLs back" || no "redo gives the directory its ACLs back"
+
+c=$(fresh)
+sparse_make "$c/f"
+want=$(sha256sum "$c/f" | cut -d' ' -f1)
+before=$(stat -c %b "$c/f")
+run "$c" "python3 $work/punch.py"
+[[ $(stat -c %b "$c/f") -lt $before ]] && ok "fallocate punch frees blocks" || no "fallocate punch frees blocks"
+undo "$c"
+[[ $(sha256sum "$c/f" | cut -d' ' -f1) == "$want" ]] && ok "undo restores punched data" || no "undo restores punched data"
+[[ $(stat -c %b "$c/f") == "$before" ]] && ok "undo brings the hole back" || no "undo brings the hole back"
+
+c=$(fresh)
+sparse_make "$c/g"
+want=$(sha256sum "$c/g" | cut -d' ' -f1)
+run "$c" 'printf x >> g'
+sid=$("$bin" list --json | python3 -c 'import json,sys; print(json.load(sys.stdin)[0]["id"])')
+bak=$(ls "$UNDO_DATA_DIR/sessions/$sid/data" | head -1)
+[[ -n $bak && $(stat -c %b "$UNDO_DATA_DIR/sessions/$sid/data/$bak") -lt 64 ]] && ok "the backup of a sparse file stays sparse" || no "the backup of a sparse file stays sparse"
+undo "$c"
+[[ $(sha256sum "$c/g" | cut -d' ' -f1) == "$want" && $(stat -c %b "$c/g") -lt 64 ]] && ok "append undo keeps the file sparse" || no "append undo keeps the file sparse"
+export UNDO_DATA_DIR=$old_store
+
 echo
 if [[ $fails -eq 0 ]]; then
     echo "all tests passed"
