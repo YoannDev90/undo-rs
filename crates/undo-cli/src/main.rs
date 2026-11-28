@@ -32,6 +32,7 @@ usage:
   undo redo [id] [flags]  re-apply an undone session
   undo diff [id]          show what a session changed, with content diffs
   undo run [--] <cmd...>  run one command with the shim armed (no hook needed)
+  undo shell [args...]    a bash/zsh/fish whose commands are captured
   undo list               list recent sessions
   undo log [--since 1h] [--limit N]
                           list recent commands, oldest first out
@@ -63,6 +64,9 @@ fn main() -> ExitCode {
     // `undo run` takes the rest of argv verbatim, before any flag parsing
     if argv.first().map(String::as_str) == Some("run") {
         return ExitCode::from(cmd_run(&argv[1..]).clamp(0, 255) as u8);
+    }
+    if argv.first().map(String::as_str) == Some("shell") {
+        return ExitCode::from(cmd_shell(&argv[1..]).clamp(0, 255) as u8);
     }
 
     let mut opts = Options::default();
@@ -119,13 +123,13 @@ fn main() -> ExitCode {
         "undo" => cmd_undo_many(&args[1..], &opts, yes),
         "show" => cmd_show(&args[1..], json),
         "checkpoint" => cmd_checkpoint(&args[1..]),
-        "checkpoints" => cmd_checkpoints(),
+        "checkpoints" => cmd_checkpoints(json),
         "uncheckpoint" => cmd_uncheckpoint(&args[1..]),
         "restore" => cmd_restore(&args[1..], &opts, yes),
-        "diff" => cmd_diff(&args[1..]),
-        "gc" => cmd_gc(args.get(1).map(String::as_str) == Some("--auto")),
+        "diff" => cmd_diff(&args[1..], json),
+        "gc" => cmd_gc(args.get(1).map(String::as_str) == Some("--auto"), json),
         "purge" => cmd_purge(yes, opts.force),
-        "doctor" => cmd_doctor(),
+        "doctor" => cmd_doctor(json),
         "mcp" => mcp::serve(),
         "apply" => match args.get(1) {
             Some(id) => match sess::get(id) {
@@ -192,6 +196,9 @@ fn report(res: &Outcome, opts: &Options, dir: Direction) {
     }
     for w in &res.skipped {
         eprintln!("skipped: {w}");
+    }
+    for n in &res.notes {
+        eprintln!("note: {n}");
     }
     if !opts.dry_run {
         let verb = if dir == Direction::Undo {
@@ -590,7 +597,7 @@ fn cmd_checkpoint(args: &[String]) -> i32 {
     }
 }
 
-fn cmd_checkpoints() -> i32 {
+fn cmd_checkpoints(json: bool) -> i32 {
     let all = match checkpoint::list() {
         Ok(c) => c,
         Err(e) => {
@@ -598,6 +605,28 @@ fn cmd_checkpoints() -> i32 {
             return 1;
         }
     };
+    if json {
+        let items: Vec<String> = all
+            .iter()
+            .map(|c| match sess::get(&c.id) {
+                Ok(s) => format!(
+                    "{{\"name\":{},\"id\":{},\"when\":{},\"changes\":{},\"command\":{}}}",
+                    jstr(&c.name),
+                    jstr(&s.id),
+                    jstr(&s.when()),
+                    s.entries.len(),
+                    jstr(&s.cmd)
+                ),
+                Err(_) => format!(
+                    "{{\"name\":{},\"id\":{},\"missing\":true}}",
+                    jstr(&c.name),
+                    jstr(&c.id)
+                ),
+            })
+            .collect();
+        println!("{{\"checkpoints\":[{}]}}", items.join(","));
+        return 0;
+    }
     if all.is_empty() {
         println!("no checkpoints");
         return 0;
@@ -832,7 +861,7 @@ fn label(prefix: &str, path: &str) -> String {
     }
 }
 
-fn cmd_diff(args: &[String]) -> i32 {
+fn cmd_diff(args: &[String], json: bool) -> i32 {
     let found = match args.first() {
         Some(id) => sess::get(id),
         None => sess::latest(),
@@ -844,8 +873,11 @@ fn cmd_diff(args: &[String]) -> i32 {
             return 1;
         }
     };
-    println!("session {} ({})\n$ {}\n", s.short_id(), s.when(), s.cmd);
+    if !json {
+        println!("session {} ({})\n$ {}\n", s.short_id(), s.when(), s.cmd);
+    }
     let mut printed = 0;
+    let mut items: Vec<String> = Vec::new();
     for e in &s.entries {
         let text = match e.op {
             Op::Mod => {
@@ -882,10 +914,27 @@ fn cmd_diff(args: &[String]) -> i32 {
             continue;
         }
         printed += 1;
+        if json {
+            items.push(format!(
+                "{{\"entry\":{},\"diff\":{}}}",
+                jstr(&e.describe()),
+                jstr(&text)
+            ));
+            continue;
+        }
         print!("{text}");
         if !text.ends_with("\n\n") {
             println!();
         }
+    }
+    if json {
+        println!(
+            "{{\"id\":{},\"command\":{},\"changes\":[{}]}}",
+            jstr(&s.id),
+            jstr(&s.cmd),
+            items.join(",")
+        );
+        return 0;
     }
     if printed == 0 {
         println!("no content changes to show");
@@ -895,13 +944,15 @@ fn cmd_diff(args: &[String]) -> i32 {
 
 // ------------------------------------------------------------ storage
 
-fn cmd_gc(auto: bool) -> i32 {
+fn cmd_gc(auto: bool, json: bool) -> i32 {
     let limits = config::limits();
     let _ = checkpoint::prune();
     let protect = checkpoint::referenced().unwrap_or_default();
     match sess::gc(limits.keep, limits.max_store, &protect) {
         Ok(n) => {
-            if !auto {
+            if json {
+                println!("{{\"removed\":{n}}}");
+            } else if !auto {
                 println!("removed {}", plural_sessions(n));
             }
             0
@@ -1002,6 +1053,130 @@ pub(crate) fn preload(shim: &Path) -> OsString {
     out
 }
 
+/// A shell whose every command is captured, without touching your rc files:
+/// the hook is sourced from a throwaway rc that sources yours first.
+fn cmd_shell(args: &[String]) -> i32 {
+    let Some(shim) = find_shim() else {
+        eprintln!("undo: libundo.so not found; set UNDO_LIB or make install");
+        return 1;
+    };
+    let shell = env::var("UNDO_SHELL")
+        .ok()
+        .or_else(|| env::var("SHELL").ok())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "bash".to_string());
+    let name = Path::new(&shell)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("bash")
+        .to_string();
+    let kind = if name.contains("bash") {
+        "bash"
+    } else if name.contains("zsh") {
+        "zsh"
+    } else if name.contains("fish") {
+        "fish"
+    } else {
+        eprintln!(
+            "undo: shell needs bash, zsh or fish (SHELL={shell}); use 'undo run -- ...' instead"
+        );
+        return 2;
+    };
+
+    // with arguments there is nothing to arm: it is one command, so let the
+    // run path handle it exactly as `undo run -- <shell> ...` would
+    if !args.is_empty() {
+        let mut run: Vec<String> = vec!["--".into(), shell];
+        run.extend(args.iter().cloned());
+        return cmd_run(&run);
+    }
+
+    // an interactive shell without a terminal ends up stopped by job
+    // control, which looks like a hang; refuse instead of pretending
+    if unsafe { libc::isatty(0) } != 1 {
+        eprintln!("undo: shell needs a terminal; use 'undo run -- <cmd>' for one command");
+        return 2;
+    }
+    let Some(hook) = find_hook(kind) else {
+        eprintln!("undo: no hook for {kind}; set UNDO_HOOK_FILE or make install");
+        return 1;
+    };
+    let dir = PathBuf::from(format!(
+        "{}/undo-shell-{}",
+        env::temp_dir().display(),
+        std::process::id()
+    ));
+    if let Err(e) = fs::create_dir_all(&dir) {
+        eprintln!("undo: {e}");
+        return 1;
+    }
+
+    let mut cmd = Command::new(&shell);
+    match kind {
+        "bash" => {
+            let rc = dir.join("bashrc");
+            let body = format!(
+                "[ -f \"$HOME/.bashrc\" ] && . \"$HOME/.bashrc\"\n. {:?}\n",
+                hook
+            );
+            if let Err(e) = fs::write(&rc, body) {
+                eprintln!("undo: {e}");
+                let _ = fs::remove_dir_all(&dir);
+                return 1;
+            }
+            cmd.arg("--rcfile").arg(&rc).arg("-i");
+        }
+        "zsh" => {
+            let rc = dir.join(".zshrc");
+            let body = format!(
+                "[ -f \"$HOME/.zshrc\" ] && . \"$HOME/.zshrc\"\n. {:?}\n",
+                hook
+            );
+            if let Err(e) = fs::write(&rc, body) {
+                eprintln!("undo: {e}");
+                let _ = fs::remove_dir_all(&dir);
+                return 1;
+            }
+            cmd.env("ZDOTDIR", &dir).arg("-i");
+        }
+        _ => {
+            cmd.arg("--init-command")
+                .arg(format!("source {:?}", hook))
+                .arg("-i");
+        }
+    }
+    let code = cmd
+        .env("UNDO_LIB", &shim)
+        .env("UNDO_SHELL_DIR", &dir)
+        .status()
+        .map(|st| st.code().unwrap_or(1))
+        .unwrap_or(1);
+    let _ = fs::remove_dir_all(&dir);
+    code
+}
+
+fn find_hook(kind: &str) -> Option<PathBuf> {
+    if let Some(p) = env::var_os("UNDO_HOOK_FILE") {
+        if !p.is_empty() {
+            return Some(PathBuf::from(p));
+        }
+    }
+    let file = format!("undo.{kind}");
+    let mut candidates = Vec::new();
+    if let Ok(exe) = env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join("../share/undo").join(&file));
+            candidates.push(dir.join("../../shell").join(&file));
+        }
+    }
+    if let Some(home) = env::var_os("HOME") {
+        candidates.push(PathBuf::from(home).join(".local/share/undo").join(&file));
+    }
+    candidates.push(PathBuf::from("/usr/local/share/undo").join(&file));
+    candidates.push(PathBuf::from("/usr/share/undo").join(&file));
+    candidates.into_iter().find(|p| p.exists())
+}
+
 fn cmd_run(args: &[String]) -> i32 {
     let mut json = false;
     let mut args = args;
@@ -1087,67 +1262,104 @@ fn cmd_run(args: &[String]) -> i32 {
 
 // -------------------------------------------------------------- doctor
 
-fn cmd_doctor() -> i32 {
+fn cmd_doctor(json: bool) -> i32 {
+    let mut checks: Vec<(&'static str, String)> = Vec::new();
     let mut bad = 0;
-    println!("undo {VERSION}");
 
     match fs::create_dir_all(sess::root()) {
         Ok(()) => {
             sess::tighten_perms();
-            println!("  ok    store {}", sess::data_dir().display());
+            checks.push(("ok", format!("store {}", sess::data_dir().display())));
         }
         Err(e) => {
-            println!("  FAIL  store {}: {e}", sess::data_dir().display());
+            checks.push(("FAIL", format!("store {}: {e}", sess::data_dir().display())));
             bad += 1;
         }
     }
 
     let (blobs, bytes, orphaned) = blob_stats();
     if blobs > 0 {
-        println!(
-            "  ok    content store: {} blob{}, {}, {} unreferenced",
-            blobs,
-            if blobs == 1 { "" } else { "s" },
-            human(bytes),
-            orphaned
-        );
+        checks.push((
+            "ok",
+            format!(
+                "content store: {} blob{}, {}, {} unreferenced",
+                blobs,
+                if blobs == 1 { "" } else { "s" },
+                human(bytes),
+                orphaned
+            ),
+        ));
     }
 
     let bpf = ebpf::probe();
     if bpf.usable {
-        println!("  ok    bpf capture available ({})", bpf.reason);
+        checks.push(("ok", format!("bpf capture available ({})", bpf.reason)));
     } else {
-        println!("  warn  bpf capture unavailable ({})", bpf.reason);
+        checks.push(("warn", format!("bpf capture unavailable ({})", bpf.reason)));
     }
 
     let shim = find_shim();
     match &shim {
-        Some(p) => println!("  ok    shim {}", p.display()),
+        Some(p) => checks.push(("ok", format!("shim {}", p.display()))),
         None => {
-            println!("  FAIL  libundo.so not found; set UNDO_LIB or install it");
+            checks.push((
+                "FAIL",
+                "libundo.so not found; set UNDO_LIB or install it".into(),
+            ));
             bad += 1;
         }
     }
 
     if env::var_os("UNDO_HOOK").is_none() {
-        println!("  warn  shell hook not active in this shell (undo run still works)");
+        checks.push((
+            "warn",
+            "shell hook not active in this shell (undo run still works)".into(),
+        ));
     } else {
-        println!(
-            "  ok    shell hook active ({})",
-            env::var("UNDO_HOOK").unwrap_or_default()
-        );
+        checks.push((
+            "ok",
+            format!(
+                "shell hook active ({})",
+                env::var("UNDO_HOOK").unwrap_or_default()
+            ),
+        ));
     }
 
     if let Some(shim) = shim {
         match canary_test(&shim) {
-            Ok(msg) => println!("  ok    {msg}"),
+            Ok(msg) => checks.push(("ok", msg)),
             Err(msg) => {
-                println!("  FAIL  {msg}");
+                checks.push(("FAIL", msg));
                 bad += 1;
             }
         }
     }
 
+    if json {
+        let items: Vec<String> = checks
+            .iter()
+            .map(|(status, detail)| {
+                format!(
+                    "{{\"status\":{},\"detail\":{}}}",
+                    jstr(status),
+                    jstr(detail)
+                )
+            })
+            .collect();
+        println!(
+            "{{\"version\":{},\"ok\":{},\"problems\":{},\"checks\":[{}]}}",
+            jstr(VERSION),
+            bad == 0,
+            bad,
+            items.join(",")
+        );
+        return if bad == 0 { 0 } else { 1 };
+    }
+
+    println!("undo {VERSION}");
+    for (status, detail) in &checks {
+        println!("  {status:<6}{detail}");
+    }
     if bad == 0 {
         println!("\nall good");
         0

@@ -43,7 +43,7 @@ Working, and tested against real filesystem operations:
 | `mkdir`, `mkdirat` | path, inherited ACLs and an explicit mode | removed |
 | `symlink`, `symlinkat`, `link`, `linkat` | path recorded | removed |
 | `chmod`, `fchmod`, `fchmodat` | old mode | mode restored |
-| `chown`, `lchown`, `fchown`, `fchownat` | old uid:gid | owner restored |
+| `chown`, `lchown`, `fchown`, `fchownat` | old uid:gid | owner restored, with a note when it needs root |
 | `utimensat`, `utimes`, `utime`, `futimens` | old and new atime/mtime | times restored |
 | `setxattr`, `lsetxattr`, `fsetxattr` | old and new value | value restored |
 | `removexattr`, `lremovexattr`, `fremovexattr` | old value | attribute back |
@@ -54,13 +54,14 @@ recreates the directory with `0777 & ~umask`; a plain `mkdir` writes exactly
 what the original writes.
 
 `undo`, `undo redo`, `undo list`, `undo log`, `undo show`, `undo diff`,
-`undo apply`, `undo run`, `undo gc`, `undo purge`, `undo pin`, `undo unpin`,
+`undo apply`, `undo run`, `undo shell`, `undo gc`, `undo purge`, `undo pin`, `undo unpin`,
 `undo undo <N>`, `undo checkpoint`, `undo checkpoints`, `undo restore`,
 `undo uncheckpoint`, `undo doctor`, `undo mcp` and `undo -i` are
 implemented, with `-n/--dry-run`, `-y/--yes`, `--force` and `--json`.
-`undo run --json` prints one JSON line describing the capture, and
-`undo mcp` serves the same operations to agents over
-[MCP](#mcp-server).
+`undo run --json` prints one JSON line describing the capture, `--json` also
+works for `list`, `log`, `show`, `diff`, `checkpoints`, `gc` and `doctor`
+so a script never has to parse a table, and `undo mcp` serves the same
+operations to agents over [MCP](#mcp-server).
 
 A full undo or redo that is interrupted resumes where it stopped: the next
 run picks up at the change after the one that was in flight, and `gc` leaves
@@ -69,7 +70,9 @@ small index at the store root, so a store with hundreds of sessions stays a
 directory scan instead of a journal parse per session. Backups copy a file
 extent by extent, so a sparse file comes back sparse, and a directory
 recreated by undo gets its POSIX ACLs back. Copies are content-addressed, so
-the same bytes are stored once however many sessions saved them.
+the same bytes are stored once however many sessions saved them, and the
+size accounting counts a shared inode once — `undo list`, `undo log` and
+the `gc` cap all report what the store really occupies, blobs included.
 
 Not ported (yet): `upgrade`, `uninstall`, the install script, completions,
 packaging, and the website. None of them are interesting for a port; see
@@ -103,7 +106,13 @@ interposes, and must survive being re-entered. Those rules are at the top of
 No daemon, no snapshotting, nothing runs between your commands.
 
 1. **Hook.** A shell hook (bash, zsh, fish) arms the shim around every
-   command: `LD_PRELOAD=libundo.so` plus `UNDO_SESSION=<dir>`.
+   command: `LD_PRELOAD=libundo.so` plus `UNDO_SESSION=<dir>`. `undo shell`
+   arms one for you: it starts bash, zsh or fish from a throwaway rc file
+   that sources yours first and then the hook, so every command in that
+   shell is captured without editing `~/.bashrc`. It needs a terminal, and
+   it cannot retrofit a shell that is already running — that is the
+   [kernel capture issue](https://github.com/YoannDev90/undo-rs/issues/2);
+   `undo run -- <cmd>` remains the way to capture a single command.
 2. **Journal.** While armed, the shim intercepts the destructive libc calls
    in the table above. Before each one goes through it saves the affected
    file into the session and appends a line to the journal. A deletion is
@@ -186,6 +195,16 @@ the `mkdir` line and before the `rmdir` line. Keeping the original's op set
 means the Go implementation replays our journals unchanged, and the ordering
 makes reverse replay remove the ACL before the rmdir and redo set it after
 the mkdir.
+
+**Ownership.** A backup copy is made by whoever runs the command, so it
+starts out owned by them. `fchown` puts the original ids on the copy, which
+works when that is the same user or when the command ran as root. When it
+does not, the ids are written next to the backup as `data/<n>-1.meta`, and
+the replayer applies them at undo time if *it* may chown; if it may not, the
+content still comes back and `undo` says so on stderr
+(`note: could not restore owner 0:0 of … (needs root)`) instead of losing the
+owner silently. Such a file also never joins the content store, since a blob
+can only carry this process's ownership.
 
 **Content-addressed backups.** A copy is stored once under
 `blobs/<xx>/<sha256>` and hardlinked into the session's `data/`, so storing
@@ -313,14 +332,21 @@ Register it with any MCP client:
 reason: an agent that does not live inside the hooked shell has no other way
 to get its own changes recorded. Everything else inspects or reverts, so an
 agent can keep using its own shell and call `undo_revert` when the result
-was not what it wanted.
+was not what it wanted. Pass a `progressToken` in `_meta` and the command's
+output arrives as `notifications/progress` while it runs, instead of in one
+lump at the end.
 
 Sessions are also exposed as resources: `resources/list` returns one
-`undo://session/<id>` per session (newest first, fifty at a time) and
-`resources/read` returns what `undo show` prints, so a client can put the
-store in a sidebar instead of calling a tool. Every tool runs against the
-store selected by `UNDO_DATA_DIR` in the server's environment, and
-`undo doctor` checks that store before the agent starts.
+`undo://session/<id>` per session (newest first, 25 per page, with
+`nextCursor`) and `resources/read` returns what `undo show` prints, so a
+client can put the store in a sidebar instead of calling a tool.
+`resources/subscribe` is real: after any tool call that changes the store,
+the server sends `notifications/resources/updated` for the subscribed URIs.
+There is no watcher thread, so those notifications only arrive while the
+server is answering a request, which is when a client can act on them
+anyway. Every tool runs against the store selected by `UNDO_DATA_DIR` in the
+server's environment, and `undo doctor` checks that store before the agent
+starts.
 
 `undo-cli` links `serde_json` for the JSON-RPC transport; `undo-core` and
 the shim still depend on `libc` alone.
@@ -404,11 +430,12 @@ the shim, which would make the cache unnecessary for the sessions the shell
 hook creates; that is not worth the allocator-free constraint today.
 
 **7. Agent integration.** In: `undo run --json`, `undo mcp`, the `undo_run`
-tool that captures a command the agent asks for, and sessions exposed as
-`undo://session/<id>` resources so a client can browse them without a tool
-call per session. What is left is streaming: `undo_run` waits for the
-command to finish and returns the whole output, where a long build would
-want progress notifications.
+tool that captures a command the agent asks for, sessions exposed as
+`undo://session/<id>` resources with pagination, `notifications/progress`
+streamed line by line while the command runs, and `resources/subscribe`
+answered with `notifications/resources/updated` after every mutating tool
+call. What is left is nothing specific: the next step is whatever an agent
+asks for.
 
 **8. Performance.** Every intercepted call does a `getenv`, a TLS lookup, an
 `lstat` and an ignore scan. Per-directory ignore verdicts cached in the shim,

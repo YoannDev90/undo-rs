@@ -37,6 +37,9 @@ pub struct Options {
 pub struct Outcome {
     pub done: usize,
     pub skipped: Vec<String>,
+    /// Things that were done but not exactly: an owner left behind because
+    /// this run may not chown, for instance.
+    pub notes: Vec<String>,
     pub actions: Vec<String>,
     /// Number of replay positions skipped because a previous run did them.
     pub start: usize,
@@ -141,51 +144,131 @@ fn xattrs(src: &Path, dst: &Path) -> bool {
     true
 }
 
+/// The owner a copy could not take at capture time, recorded next to it by
+/// the shim when `fchown` failed.
+fn saved_owner(backup: &Path) -> Option<(u32, u32)> {
+    let text = fs::read_to_string(PathBuf::from(format!("{}.meta", backup.display()))).ok()?;
+    let (uid, gid) = text.trim().split_once(':')?;
+    Some((uid.trim().parse().ok()?, gid.trim().parse().ok()?))
+}
+
+/// Applies a recorded owner when this run is allowed to. A note comes back
+/// when it is not, because ownership is part of what a file *is*.
+fn restore_owner(path: &Path) -> Option<String> {
+    let (uid, gid) = saved_owner(path)?;
+    let meta = fs::symlink_metadata(path).ok()?;
+    if meta.uid() == uid && meta.gid() == gid {
+        return None;
+    }
+    let ok = match cpath(path) {
+        Ok(c) => (unsafe { libc::chown(c.as_ptr(), uid, gid) }) == 0,
+        Err(_) => false,
+    };
+    (!ok).then(|| {
+        format!(
+            "could not restore owner {uid}:{gid} of {} (needs root)",
+            path.display()
+        )
+    })
+}
+
+/// Reflink where the filesystem has it, else copy only the data extents so a
+/// hole stays a hole, else a plain copy.
+fn copy_content(src: &Path, dst: &Path) -> io::Result<()> {
+    const FICLONE: libc::c_ulong = 0x4004_9409;
+    let cs = cpath(src)?;
+    let cd = cpath(dst)?;
+    let inf = unsafe { libc::open(cs.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
+    if inf < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let outf = unsafe {
+        libc::open(
+            cd.as_ptr(),
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC,
+            0o600,
+        )
+    };
+    if outf < 0 {
+        unsafe { libc::close(inf) };
+        return Err(io::Error::last_os_error());
+    }
+    let mut ok = unsafe { libc::ioctl(outf, FICLONE, inf) } == 0;
+    if !ok {
+        let mut st: libc::stat = unsafe { core::mem::zeroed() };
+        ok = unsafe { libc::fstat(inf, &mut st) } == 0
+            && unsafe { libc::ftruncate(outf, st.st_size) } == 0
+            && copy_extents(inf, outf);
+    }
+    unsafe {
+        libc::close(inf);
+        libc::close(outf);
+    }
+    if ok {
+        return Ok(());
+    }
+    let _ = fs::remove_file(dst);
+    fs::copy(src, dst).map(|_| ())
+}
+
+fn copy_extents(inf: libc::c_int, outf: libc::c_int) -> bool {
+    let mut buf = vec![0u8; 1 << 16];
+    let mut pos: libc::off_t = 0;
+    loop {
+        let data = unsafe { libc::lseek(inf, pos, libc::SEEK_DATA) };
+        if data < 0 {
+            return unsafe { *libc::__errno_location() } == libc::ENXIO;
+        }
+        let hole = unsafe { libc::lseek(inf, data, libc::SEEK_HOLE) };
+        if hole < 0 {
+            return false;
+        }
+        let mut off = data;
+        while off < hole {
+            let want = ((hole - off) as usize).min(buf.len());
+            let n = unsafe { libc::pread(inf, buf.as_mut_ptr() as *mut c_void, want, off) };
+            if n <= 0 {
+                return false;
+            }
+            let n = n as i64;
+            let mut done = 0i64;
+            while done < n {
+                let w = unsafe {
+                    libc::pwrite(
+                        outf,
+                        buf[done as usize..].as_ptr() as *const c_void,
+                        (n - done) as usize,
+                        off + done,
+                    )
+                };
+                if w <= 0 {
+                    return false;
+                }
+                done += w as i64;
+            }
+            off += n;
+        }
+        pos = hole;
+    }
+}
+
 /// A backup that is a hardlink into the content store, or into another
 /// session, cannot be renamed into place: the live file would then share its
 /// inode with every session holding the same bytes, and the next in-place
 /// write would rewrite their backups too. Replace the link with a private
-/// copy first; the other links keep the content.
+/// copy first (keeping holes and ownership); the other links keep the content.
 fn unshare(backup: &Path) -> io::Result<()> {
     let meta = fs::symlink_metadata(backup)?;
     if meta.nlink() <= 1 || !meta.is_file() {
         return Ok(());
     }
     let tmp = PathBuf::from(format!("{}.undo-copy", backup.display()));
-    let cloned = cpath(backup).and_then(|src| {
-        let dst = cpath(&tmp)?;
-        let inf = unsafe { libc::open(src.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
-        if inf < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let outf = unsafe {
-            libc::open(
-                dst.as_ptr(),
-                libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC,
-                0o600,
-            )
-        };
-        if outf < 0 {
-            unsafe { libc::close(inf) };
-            return Err(io::Error::last_os_error());
-        }
-        const FICLONE: libc::c_ulong = 0x4004_9409;
-        let rc = unsafe { libc::ioctl(outf, FICLONE, inf) };
-        unsafe {
-            libc::close(inf);
-            libc::close(outf);
-        }
-        if rc == 0 {
-            Ok(())
-        } else {
-            let _ = fs::remove_file(&tmp);
-            Err(io::Error::other("reflink unsupported"))
-        }
-    });
-    if cloned.is_err() {
-        fs::copy(backup, &tmp)?;
-    }
+    let _ = fs::remove_file(&tmp);
+    copy_content(backup, &tmp)?;
     fs::set_permissions(&tmp, fs::Permissions::from_mode(meta.mode() & 0o7777))?;
+    if let Ok(c) = cpath(&tmp) {
+        unsafe { libc::chown(c.as_ptr(), meta.uid(), meta.gid()) };
+    }
     set_times(&tmp, &meta);
     xattrs(backup, &tmp);
     fs::rename(&tmp, backup)
@@ -428,6 +511,9 @@ fn apply_one(
         // symmetric: swap the on-disk file with the backup
         Op::Mod => {
             act!();
+            if let Some(note) = restore_owner(p(1)) {
+                out.notes.push(note);
+            }
             unshare(p(1))?;
             swap_any(p(0), p(1))?;
         }

@@ -274,7 +274,9 @@ fn set_meta(src: &[u8; PMAX], tmp: &[u8], st: &libc::stat) -> bool {
         },
     ];
     let ok = unsafe {
-        libc::fchmod(fd, st.st_mode & 0o7777) == 0 && libc::futimens(fd, times.as_ptr()) == 0
+        libc::fchown(fd, st.st_uid, st.st_gid) == 0
+            && libc::fchmod(fd, st.st_mode & 0o7777) == 0
+            && libc::futimens(fd, times.as_ptr()) == 0
     };
     unsafe { libc::close(fd) };
     if !ok {

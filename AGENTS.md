@@ -82,6 +82,20 @@ Everything in `crates/undo-shim` runs inside someone else's libc call:
   is an e2e test named for exactly that.
 - Blob entries are hardlinks, so garbage is an entry with `nlink() == 1`:
   `gc` sweeps those after removing sessions and `purge` wipes `blobs/`.
+- A copy takes the source's uid/gid with `fchown`. When that fails (not
+  root, not the owner) the ids go to `<backup>.meta` and `restore_owner` in
+  `restore.rs` applies them before the swap, reporting a `note:` when it
+  cannot. The sidecar must stay next to the backup across swaps, and code
+  that moves a backup elsewhere has to move it too. Never dedup a file that
+  belongs to someone else: a blob can only carry this process's ownership.
+- Disk accounting goes through `session::Usage`, which keys inodes by
+  `(dev, ino)` and counts blobs, so a shared copy is charged once and a
+  removal frees only the inodes nothing else references. `dir_size` dedupes
+  within one session for the same reason; keep both inode-aware.
+- MCP: `undo_run` streams the child's output as
+  `notifications/progress` when the client sends a `progressToken`, and a
+  mutating tool call emits `notifications/resources/updated` for whatever
+  is subscribed. Resources page at 25 with an index cursor.
 - The MCP server is a thin wrapper: `undo_run` is the only tool that spawns
   something, and it reuses `find_shim`/`preload` from `main.rs` rather than
   reimplementing capture. A new tool should map to a CLI verb the same way.

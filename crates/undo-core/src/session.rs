@@ -620,18 +620,130 @@ pub fn tighten_perms() {
 }
 
 pub fn dir_size(dir: &Path) -> u64 {
+    let mut seen = HashMap::new();
+    dir_size_of(dir, &mut seen)
+}
+
+/// Backups are hardlinks into the content store, so the same inode can appear
+/// twice under one session; count it once, or every session that deduped
+/// would report the shared bytes as its own.
+fn dir_size_of(dir: &Path, seen: &mut HashMap<(u64, u64), ()>) -> u64 {
     let mut total = 0;
     let Ok(entries) = fs::read_dir(dir) else {
         return 0;
     };
     for entry in entries.flatten() {
         match entry.file_type() {
-            Ok(t) if t.is_dir() => total += dir_size(&entry.path()),
-            Ok(t) if t.is_file() => total += entry.metadata().map(|m| m.len()).unwrap_or(0),
+            Ok(t) if t.is_dir() => total += dir_size_of(&entry.path(), seen),
+            Ok(t) if t.is_file() => {
+                if let Ok(m) = entry.metadata() {
+                    if seen.insert((m.dev(), m.ino()), ()).is_none() {
+                        total += m.len();
+                    }
+                }
+            }
             _ => {}
         }
     }
     total
+}
+
+/// What the store really occupies: an inode shared by several sessions (or
+/// by a session and a blob entry) counts once, and the blobs count too.
+#[derive(Default)]
+pub struct Usage {
+    /// (dev, ino) -> (size, how many places reference it)
+    inodes: HashMap<(u64, u64), (u64, usize)>,
+}
+
+impl Usage {
+    pub fn add(&mut self, dir: &Path) {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            match entry.file_type() {
+                Ok(t) if t.is_dir() => self.add(&entry.path()),
+                Ok(t) if t.is_file() => {
+                    if let Ok(m) = entry.metadata() {
+                        let slot = self
+                            .inodes
+                            .entry((m.dev(), m.ino()))
+                            .or_insert((m.len(), 0));
+                        slot.1 += 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    pub fn total(&self) -> u64 {
+        self.inodes.values().map(|(size, _)| *size).sum()
+    }
+
+    /// Bytes that would really be freed by dropping `dir`: only the inodes
+    /// nothing else references any more.
+    pub fn exclusive(&self, dir: &Path) -> u64 {
+        let mut seen = HashMap::new();
+        self.exclusive_of(dir, &mut seen)
+    }
+
+    fn exclusive_of(&self, dir: &Path, seen: &mut HashMap<(u64, u64), ()>) -> u64 {
+        let mut total = 0;
+        let Ok(entries) = fs::read_dir(dir) else {
+            return 0;
+        };
+        for entry in entries.flatten() {
+            match entry.file_type() {
+                Ok(t) if t.is_dir() => total += self.exclusive_of(&entry.path(), seen),
+                Ok(t) if t.is_file() => {
+                    if let Ok(m) = entry.metadata() {
+                        let key = (m.dev(), m.ino());
+                        if seen.insert(key, ()).is_none() {
+                            if let Some((size, refs)) = self.inodes.get(&key) {
+                                if *refs <= 1 {
+                                    total += *size;
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        total
+    }
+
+    pub fn release(&mut self, dir: &Path) {
+        self.release_of(dir, &mut HashMap::new());
+    }
+
+    fn release_of(&mut self, dir: &Path, seen: &mut HashMap<(u64, u64), ()>) {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            match entry.file_type() {
+                Ok(t) if t.is_dir() => self.release_of(&entry.path(), seen),
+                Ok(t) if t.is_file() => {
+                    if let Ok(m) = entry.metadata() {
+                        let key = (m.dev(), m.ino());
+                        if seen.insert(key, ()).is_some() {
+                            continue;
+                        }
+                        if let Some(slot) = self.inodes.get_mut(&key) {
+                            slot.1 = slot.1.saturating_sub(1);
+                            if slot.1 == 0 {
+                                self.inodes.remove(&key);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
 }
 
 /// Drops blob entries that nothing links to any more.
@@ -669,27 +781,37 @@ pub fn sweep_blobs() -> usize {
 /// `undo` reverts.
 pub fn gc(keep: usize, max_bytes: u64, protect: &[String]) -> io::Result<usize> {
     tighten_perms();
+    let metas = list_meta()?;
+    // The cap is about disk usage, and shared content is on disk once.
+    let mut usage = Usage::default();
+    for m in &metas {
+        usage.add(&m.dir.join("data"));
+    }
+    usage.add(&data_dir().join("blobs"));
+    let mut total = usage.total();
     let mut removed = 0;
     let mut kept = 0;
-    let mut total = 0u64;
-    for m in list_meta()? {
+    for m in &metas {
         if m.live() || m.pinned || m.has_progress() || protect.iter().any(|id| id == &m.id) {
             continue;
         }
         if m.changes == 0 {
             if m.remove().is_ok() {
                 removed += 1;
+                usage.release(&m.dir.join("data"));
             }
             continue;
         }
         kept += 1;
-        total += m.bytes;
         if kept == 1 {
             continue;
         }
         if kept > keep || total > max_bytes {
+            let freed = usage.exclusive(&m.dir.join("data"));
             if m.remove().is_ok() {
                 removed += 1;
+                usage.release(&m.dir.join("data"));
+                total = total.saturating_sub(freed);
             }
         }
     }

@@ -512,8 +512,12 @@ fn copy_file(src: &[u8; PMAX], dst: &[u8; PMAX], st: &libc::stat) -> Option<bool
     // Sparse files keep their own path: the blob is a plain write of the
     // logical bytes, so a hole would come back allocated. Dedup is for the
     // dense files that make up most of a store.
+    // A blob is created by this process, so it can only carry this
+    // process's ownership; a file that belongs to someone else keeps its own
+    // copy (and its sidecar) instead of joining the store.
+    let ours = st.st_uid == unsafe { libc::geteuid() } && st.st_gid == unsafe { libc::getegid() };
     let dense = (st.st_blocks as u64).saturating_mul(512) >= st.st_size.unsigned_abs();
-    if dense {
+    if dense && ours {
         if let Some(new) = crate::blob::store(src, dst, st) {
             return Some(new);
         }
@@ -550,6 +554,48 @@ fn open_pair(src: &[u8; PMAX], dst: &[u8; PMAX]) -> Option<(c_int, c_int)> {
     Some((in_fd, out_fd))
 }
 
+/// Records the owner a copy could not take, next to the backup, so that a
+/// replay running as root can put it back. Only a privileged process may
+/// chown to someone else's ids, and losing ownership silently would be a
+/// fidelity hole nobody notices until it matters.
+fn note_owner(dst: &[u8; PMAX], uid: u32, gid: u32) {
+    let Some(real_open) = crate::real_sym!(
+        b"open\0",
+        unsafe extern "C" fn(*const c_char, c_int, ...) -> c_int
+    ) else {
+        return;
+    };
+    let mut path = [0u8; PMAX];
+    let len = dst.iter().position(|&b| b == 0).unwrap_or(PMAX);
+    if len + 6 >= PMAX {
+        return;
+    }
+    path[..len].copy_from_slice(&dst[..len]);
+    path[len..len + 5].copy_from_slice(b".meta");
+    path[len + 5] = 0;
+    let fd = unsafe {
+        real_open(
+            path.as_ptr() as *const c_char,
+            libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC | libc::O_CLOEXEC,
+            0o600 as libc::c_uint,
+        )
+    };
+    if fd < 0 {
+        return;
+    }
+    let mut buf = [0u8; 32];
+    let mut n = crate::sys::fmt_u64(uid as u64, &mut buf);
+    buf[n] = b':';
+    n += 1;
+    n += crate::sys::fmt_u64(gid as u64, &mut buf[n..]);
+    buf[n] = b'\n';
+    n += 1;
+    unsafe {
+        libc::write(fd, buf.as_ptr() as *const c_void, n);
+        libc::close(fd);
+    }
+}
+
 /// The copy has its own inode, so mode, times and attributes come along.
 fn set_copy_meta(fd: c_int, src: &[u8; PMAX], dst: &[u8; PMAX], st: &libc::stat) {
     let times = [
@@ -562,9 +608,14 @@ fn set_copy_meta(fd: c_int, src: &[u8; PMAX], dst: &[u8; PMAX], st: &libc::stat)
             tv_nsec: st.st_mtime_nsec,
         },
     ];
+    // chown first: it clears the setuid and setgid bits
+    let owned = unsafe { libc::fchown(fd, st.st_uid, st.st_gid) } == 0;
     unsafe {
         libc::fchmod(fd, st.st_mode & 0o7777);
         libc::futimens(fd, times.as_ptr());
+    }
+    if !owned {
+        note_owner(dst, st.st_uid, st.st_gid);
     }
     copy_xattrs(&src[..], &dst[..]);
 }

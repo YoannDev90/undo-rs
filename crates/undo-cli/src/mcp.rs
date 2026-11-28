@@ -8,6 +8,7 @@
 use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::sync::mpsc;
 
 use serde_json::{Value, json};
 
@@ -16,13 +17,16 @@ const PROTOCOL: &str = "2025-06-18";
 pub fn serve() -> i32 {
     let stdin = io::stdin();
     let mut out = io::stdout();
+    let mut subs: Vec<String> = Vec::new();
     for line in stdin.lock().lines() {
         let Ok(line) = line else { break };
         let line = line.trim();
         if line.is_empty() {
             continue;
         }
-        let Some(reply) = handle(line) else { continue };
+        let Some(reply) = handle(line, &mut out, &mut subs) else {
+            continue;
+        };
         if writeln!(out, "{reply}").and_then(|_| out.flush()).is_err() {
             break;
         }
@@ -30,7 +34,7 @@ pub fn serve() -> i32 {
     0
 }
 
-fn handle(line: &str) -> Option<String> {
+fn handle(line: &str, out: &mut impl Write, subs: &mut Vec<String>) -> Option<String> {
     let msg: Value = match serde_json::from_str(line) {
         Ok(v) => v,
         Err(_) => return Some(error(&Value::Null, -32700, "parse error")),
@@ -53,7 +57,9 @@ fn handle(line: &str) -> Option<String> {
                 "protocolVersion": version,
                 "capabilities": {
                     "tools": {"listChanged": false},
-                    "resources": {"listChanged": false, "subscribe": false}
+                    // subscribe is real: a mutating tool call pushes
+                    // notifications/resources/updated for what is subscribed
+                    "resources": {"listChanged": false, "subscribe": true}
                 },
                 "serverInfo": {"name": "undo", "version": crate::VERSION},
                 "instructions": "Filesystem undo store. undo_list and undo_log show what recent commands changed; undo_revert reverts the last one (or the session id given) and undo_restore goes back to a named checkpoint. undo_run executes a command under the same capture, which is how a caller that is not running inside the hooked shell gets its own changes recorded. Sessions are also exposed as resources (undo://session/<id>). Every tool runs against the store selected by UNDO_DATA_DIR in this server's environment."
@@ -61,10 +67,12 @@ fn handle(line: &str) -> Option<String> {
         }
         "ping" => Ok(json!({})),
         "tools/list" => Ok(json!({"tools": tools()})),
-        "resources/list" => Ok(resources()),
+        "resources/list" => Ok(resources(&params)),
         "resources/read" => read_resource(&params),
+        "resources/subscribe" => subscribe(&params, subs),
+        "resources/unsubscribe" => unsubscribe(&params, subs),
         "prompts/list" => Ok(json!({"prompts": []})),
-        "tools/call" => call_tool(&params),
+        "tools/call" => call_tool(&params, out, subs),
         other => Err((-32601, format!("method not found: {other}"))),
     };
     Some(match result {
@@ -188,7 +196,15 @@ fn tools() -> Value {
     ])
 }
 
-fn call_tool(params: &Value) -> Result<Value, (i32, String)> {
+fn call_tool(
+    params: &Value,
+    out: &mut impl Write,
+    subs: &mut Vec<String>,
+) -> Result<Value, (i32, String)> {
+    let token = params
+        .get("_meta")
+        .and_then(|m| m.get("progressToken"))
+        .cloned();
     let name = params
         .get("name")
         .and_then(Value::as_str)
@@ -249,7 +265,13 @@ fn call_tool(params: &Value) -> Result<Value, (i32, String)> {
             }
         }
         "undo_checkpoints" => argv.push("checkpoints".into()),
-        "undo_run" => return run_captured(&args),
+        "undo_run" => {
+            let result = run_captured(&args, token.as_ref(), out);
+            if result.is_ok() {
+                touch(out, subs);
+            }
+            return result;
+        }
         "undo_restore" => {
             argv.push("restore".into());
             if let Some(name) = str_arg(&args, "name") {
@@ -261,6 +283,12 @@ fn call_tool(params: &Value) -> Result<Value, (i32, String)> {
         other => return Err((-32602, format!("unknown tool: {other}"))),
     }
 
+    if matches!(
+        name,
+        "undo_revert" | "undo_redo" | "undo_restore" | "undo_checkpoint"
+    ) {
+        touch(out, subs);
+    }
     let (code, text) = run_undo(&argv);
     let text = if text.trim().is_empty() {
         format!("exit {code}")
@@ -275,10 +303,18 @@ fn call_tool(params: &Value) -> Result<Value, (i32, String)> {
 
 /// Sessions are worth reading as a whole: one resource per session, named
 /// after the command and sorted newest first like `undo list`.
-fn resources() -> Value {
+fn resources(params: &Value) -> Value {
+    const PAGE: usize = 25;
+    let start = params
+        .get("cursor")
+        .and_then(Value::as_str)
+        .and_then(|c| c.parse::<usize>().ok())
+        .unwrap_or(0);
     let mut items = Vec::new();
+    let mut more = false;
     if let Ok(list) = undo_core::session::list_meta() {
-        for m in list.iter().take(50) {
+        more = list.len() > start + PAGE;
+        for m in list.iter().skip(start).take(PAGE) {
             let mut description = format!("{} change(s), {} bytes", m.changes, m.bytes);
             if m.undone {
                 description.push_str(", undone");
@@ -294,7 +330,31 @@ fn resources() -> Value {
             }));
         }
     }
-    json!({"resources": items})
+    let mut result = json!({"resources": items});
+    if more {
+        result["nextCursor"] = json!((start + PAGE).to_string());
+    }
+    result
+}
+
+fn subscribe(params: &Value, subs: &mut Vec<String>) -> Result<Value, (i32, String)> {
+    let uri = params
+        .get("uri")
+        .and_then(Value::as_str)
+        .ok_or((-32602, "missing uri".to_string()))?;
+    if !subs.iter().any(|s| s == uri) {
+        subs.push(uri.to_string());
+    }
+    Ok(json!({}))
+}
+
+fn unsubscribe(params: &Value, subs: &mut Vec<String>) -> Result<Value, (i32, String)> {
+    let uri = params
+        .get("uri")
+        .and_then(Value::as_str)
+        .ok_or((-32602, "missing uri".to_string()))?;
+    subs.retain(|s| s != uri);
+    Ok(json!({}))
 }
 
 fn read_resource(params: &Value) -> Result<Value, (i32, String)> {
@@ -317,7 +377,11 @@ fn read_resource(params: &Value) -> Result<Value, (i32, String)> {
 /// The one tool that runs something: a command line under the same capture
 /// the shell hook uses, so a caller that lives outside the hooked shell can
 /// record its own work and revert it through `undo_revert`.
-fn run_captured(args: &Value) -> Result<Value, (i32, String)> {
+fn run_captured(
+    args: &Value,
+    token: Option<&Value>,
+    out: &mut impl Write,
+) -> Result<Value, (i32, String)> {
     let Some(command) = str_arg(args, "command") else {
         return Err((-32602, "missing command".to_string()));
     };
@@ -335,17 +399,45 @@ fn run_captured(args: &Value) -> Result<Value, (i32, String)> {
     if let Some(dir) = str_arg(args, "cwd") {
         cmd.current_dir(dir);
     }
-    let out = match cmd.output() {
-        Ok(o) => o,
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
         Err(e) => {
             let _ = s.remove();
             return Err((-32603, format!("failed to run: {e}")));
         }
     };
+    // Read both streams while the command runs: a long build has to be able
+    // to report progress, and its output is part of the result anyway.
+    let (tx, rx) = mpsc::channel::<(bool, String)>();
+    if let Some(pipe) = child.stdout.take() {
+        pump(pipe, false, tx.clone());
+    }
+    if let Some(pipe) = child.stderr.take() {
+        pump(pipe, true, tx.clone());
+    }
+    drop(tx);
+
+    let (mut stdout, mut stderr) = (String::new(), String::new());
+    let mut seen = 0u64;
+    for (is_err, line) in rx {
+        seen += 1;
+        if let Some(token) = token {
+            // A build can print thousands of lines; keep the stream useful
+            // without flooding the client.
+            if seen <= 50 || seen % 25 == 0 {
+                progress(out, token, seen, &line);
+            }
+        }
+        let sink = if is_err { &mut stderr } else { &mut stdout };
+        sink.push_str(&line);
+        sink.push('\n');
+    }
+    let code = match child.wait() {
+        Ok(st) => st.code().unwrap_or(-1),
+        Err(_) => -1,
+    };
     let _ = s.mark_done();
-    let code = out.status.code().unwrap_or(-1);
-    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
-    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
 
     let (id, changes, bytes) = match undo_core::session::get(&s.id) {
         Ok(fresh) if !fresh.entries.is_empty() => {
@@ -378,6 +470,51 @@ fn run_captured(args: &Value) -> Result<Value, (i32, String)> {
         "structuredContent": {"id": id, "changes": changes, "bytes": bytes, "exit": code},
         "isError": false
     }))
+}
+
+/// The store moved: tell whoever subscribed to a session about it. There is
+/// no watcher thread, so this only fires while the server is answering,
+/// which is exactly when a subscriber can do something about it.
+fn touch(out: &mut impl Write, subs: &[String]) {
+    for uri in subs {
+        let msg = json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/resources/updated",
+            "params": {"uri": uri}
+        });
+        let _ = writeln!(out, "{msg}").and_then(|_| out.flush());
+    }
+}
+
+fn progress(out: &mut impl Write, token: &Value, n: u64, message: &str) {
+    let msg = json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/progress",
+        "params": {"progressToken": token, "progress": n, "message": message}
+    });
+    let _ = writeln!(out, "{msg}").and_then(|_| out.flush());
+}
+
+/// One thread per pipe, so a command that fills stderr while we read stdout
+/// cannot deadlock.
+fn pump<R: io::Read + Send + 'static>(pipe: R, is_err: bool, tx: mpsc::Sender<(bool, String)>) {
+    std::thread::spawn(move || {
+        let mut reader = io::BufReader::new(pipe);
+        let mut buf = Vec::new();
+        loop {
+            buf.clear();
+            match reader.read_until(b'\n', &mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    let line = String::from_utf8_lossy(&buf);
+                    let line = line.trim_end_matches(['\n', '\r']).to_string();
+                    if tx.send((is_err, line)).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
 }
 
 fn str_arg(args: &Value, key: &str) -> Option<String> {

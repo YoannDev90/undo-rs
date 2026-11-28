@@ -211,6 +211,29 @@ if ( cd "$c" && "$bin" list --json ) | python3 -c 'import json,sys; d=json.load(
 else
     no "list --json parses"
 fi
+( cd "$c" && "$bin" checkpoint json-point >/dev/null 2>&1 )
+if ( cd "$c" && "$bin" diff --json ) | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["changes"] and d["changes"][0]["entry"].startswith("deleted")' 2>/dev/null; then
+    ok "diff --json names the change"
+else
+    no "diff --json names the change"
+fi
+# diff --json must be parseable even when nothing changed content-wise
+( cd "$c" && "$bin" diff --json ) | python3 -c 'import json,sys; json.load(sys.stdin)' 2>/dev/null && ok "diff --json is valid json" || no "diff --json is valid json"
+if ( cd "$c" && "$bin" checkpoints --json ) | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["checkpoints"][0]["name"]=="json-point" and len(d["checkpoints"][0]["id"])==16' 2>/dev/null; then
+    ok "checkpoints --json lists the name and id"
+else
+    no "checkpoints --json lists the name and id"
+fi
+if ( cd "$c" && "$bin" doctor --json ) | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["ok"] is True and d["problems"]==0 and any(c["status"]=="ok" for c in d["checks"])' 2>/dev/null; then
+    ok "doctor --json reports ok"
+else
+    no "doctor --json reports ok"
+fi
+if ( cd "$c" && "$bin" gc --json ) | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["removed"]>=0' 2>/dev/null; then
+    ok "gc --json reports the count"
+else
+    no "gc --json reports the count"
+fi
 
 echo "== doctor =="
 if ( cd "$c" && "$bin" doctor ) >/dev/null 2>&1; then
@@ -393,6 +416,36 @@ out=$(mcp_req \
 check 'import json,sys; m={str(x["id"]):x for x in map(json.loads,sys.stdin) if "id" in x}; assert "run.txt" in m["23"]["result"]["contents"][0]["text"]' "resources/read returns the session"
 [[ -f $c/run.txt ]] && ok "undo_revert takes the id undo_run returned" || no "undo_revert takes the id undo_run returned"
 check 'import json,sys; m={str(x["id"]):x for x in map(json.loads,sys.stdin) if "id" in x}; assert m["25"]["error"]["code"]==-32602' "unknown resource is a JSON-RPC error"
+
+out=$(mcp_req \
+    '{"jsonrpc":"2.0","id":31,"method":"resources/subscribe","params":{"uri":"undo://session/all"}}' \
+    "{\"jsonrpc\":\"2.0\",\"id\":32,\"method\":\"tools/call\",\"params\":{\"name\":\"undo_run\",\"arguments\":{\"command\":\"echo p1; echo p2\"},\"_meta\":{\"progressToken\":\"tok\"}}}" \
+    '{"jsonrpc":"2.0","id":33,"method":"tools/call","params":{"name":"undo_redo","arguments":{}}}')
+progress_check='import json,sys
+msgs=[json.loads(l) for l in sys.stdin]
+prog=[m for m in msgs if m.get("method")=="notifications/progress"]
+upd=[m for m in msgs if m.get("method")=="notifications/resources/updated"]
+replies={str(m["id"]):m for m in msgs if "id" in m}
+assert [p["params"]["progressToken"] for p in prog]==["tok","tok"], prog
+assert [p["params"]["message"] for p in prog]==["p1","p2"], prog
+assert upd and upd[0]["params"]["uri"]=="undo://session/all", upd
+assert "p1" in replies["32"]["result"]["content"][0]["text"]
+assert replies["33"]["result"]["isError"] is False'
+check "$progress_check" "undo_run streams progress and announces subscribed updates"
+
+old_store=$UNDO_DATA_DIR
+export UNDO_DATA_DIR=$work/mcp-page
+c=$(fresh)
+for i in $(seq 1 26); do
+    printf 'x\n' >"$c/p$i.txt"
+    run "$c" "rm p$i.txt"
+done
+out=$(mcp_req \
+    '{"jsonrpc":"2.0","id":41,"method":"resources/list"}' \
+    '{"jsonrpc":"2.0","id":42,"method":"resources/list","params":{"cursor":"25"}}')
+check 'import json,sys; m={str(x["id"]):x for x in map(json.loads,sys.stdin) if "id" in x}; assert len(m["41"]["result"]["resources"])==25 and m["41"]["result"]["nextCursor"]=="25"' "resources/list pages at 25"
+check 'import json,sys; m={str(x["id"]):x for x in map(json.loads,sys.stdin) if "id" in x}; assert len(m["42"]["result"]["resources"])==1 and "nextCursor" not in m["42"]["result"]' "the cursor reaches the last page"
+export UNDO_DATA_DIR=$old_store
 export UNDO_DATA_DIR=$old_store
 
 echo "== interrupted undo =="
@@ -581,6 +634,71 @@ run "$c" 'printf y >> b'
 
 "$bin" purge -y --force >/dev/null 2>&1
 [[ $(find "$UNDO_DATA_DIR/blobs" -type f 2>/dev/null | wc -l) -eq 0 ]] && ok "purge sweeps the content store" || no "purge sweeps the content store"
+export UNDO_DATA_DIR=$old_store
+
+echo "== owners =="
+old_store=$UNDO_DATA_DIR
+export UNDO_DATA_DIR=$work/owner-store
+c=$(fresh)
+if sudo -n true 2>/dev/null; then
+    sudo sh -c "printf 'root\n' >'$c/owned.txt'; chmod 666 '$c/owned.txt'"
+    run "$c" 'printf y >> owned.txt'
+    ls "$UNDO_DATA_DIR"/sessions/*/data/*.meta >/dev/null 2>&1 && ok "a copy that cannot chown records the owner" || no "a copy that cannot chown records the owner"
+    if ( cd "$c" && "$bin" -y ) 2>&1 | grep -q "note: could not restore owner"; then
+        ok "undo says which owner it could not restore"
+    else
+        no "undo says which owner it could not restore"
+    fi
+    redo "$c"
+    sudo env UNDO_DATA_DIR="$UNDO_DATA_DIR" UNDO_LIB="$UNDO_LIB" "$bin" -y >/dev/null 2>&1
+    [[ $(stat -c %U "$c/owned.txt" 2>/dev/null) == root ]] && ok "a root replay restores the owner" || no "a root replay restores the owner"
+    [[ $(cat "$c/owned.txt" 2>/dev/null) == root ]] && ok "and the content with it" || no "and the content with it"
+else
+    echo "skip  owners (needs passwordless sudo)"
+fi
+export UNDO_DATA_DIR=$old_store
+
+echo "== accounting =="
+old_store=$UNDO_DATA_DIR
+export UNDO_DATA_DIR=$work/account-store
+c=$(fresh)
+head -c 65536 /dev/zero | tr '\0' 'a' >"$c/one.txt"
+ln "$c/one.txt" "$c/two.txt"
+run "$c" 'rm one.txt two.txt'
+bytes=$( ( cd "$c" && "$bin" log --json ) | python3 -c '
+import json,sys
+d=json.load(sys.stdin)
+print(d[0]["bytes"])
+')
+# two hardlinks to one inode are one copy on disk, so the journal must not
+# charge the session twice for them
+[[ $bytes -lt 100000 ]] && ok "a session counts a shared inode once ($bytes bytes)" || no "a session counts a shared inode once ($bytes bytes)"
+export UNDO_DATA_DIR=$work/dedup-store
+head -c 65536 /dev/urandom >"$c/big.txt"
+cp -p "$c/big.txt" "$work/big.bak"
+run "$c" 'cat ../big.bak > big.txt'
+cp -p "$work/big.bak" "$c/big.txt"
+run "$c" 'cat ../big.bak > big.txt'
+[[ $(( $(find "$UNDO_DATA_DIR/blobs" -type f | wc -l) )) -eq 1 ]] && ok "identical metadata and bytes stored once" || no "identical metadata and bytes stored once"
+UNDO_MAX_STORE=96000 "$bin" gc >/dev/null 2>&1
+[[ $( ( cd "$c" && "$bin" list ) | wc -l ) -eq 2 ]] && ok "the size cap counts a shared blob once" || no "the size cap counts a shared blob once"
+export UNDO_DATA_DIR=$old_store
+
+echo "== shell =="
+old_store=$UNDO_DATA_DIR
+export UNDO_DATA_DIR=$work/shell-store
+c=$(fresh)
+printf 'x\n' >"$c/s1.txt"
+# a pty, because an interactive shell without a terminal stops on job control
+( cd "$c" && printf 'rm s1.txt\nexit\n' | script -qec \
+    "SHELL=/bin/bash UNDO_HOOK_FILE=$here/shell/undo.bash $bin shell" /dev/null >/dev/null 2>&1 )
+( cd "$c" && "$bin" list ) | grep -q "rm s1.txt" && ok "undo shell captures without touching your rc" || no "undo shell captures without touching your rc"
+[[ ! -e $c/s1.txt ]] && ok "and the command really ran" || no "and the command really ran"
+( cd "$c" && SHELL=/bin/bash "$bin" shell ) </dev/null >/dev/null 2>&1
+[[ $? -eq 2 ]] && ok "no terminal means no interactive shell, not a hang" || no "no terminal means no interactive shell, not a hang"
+printf 'y\n' >"$c/s2.txt"
+( cd "$c" && SHELL=/bin/bash "$bin" shell -c 'rm s2.txt' ) </dev/null >/dev/null 2>&1
+( cd "$c" && "$bin" list ) | grep -q "rm s2.txt" && ok "undo shell -c is one captured command" || no "undo shell -c is one captured command"
 export UNDO_DATA_DIR=$old_store
 
 echo
