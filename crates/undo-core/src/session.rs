@@ -17,6 +17,7 @@
 //!
 //! `progress` is our own addition and the Go CLI ignores it.
 
+use std::collections::HashMap;
 use std::fs;
 use std::io;
 use std::os::unix::fs::{FileExt, PermissionsExt};
@@ -80,15 +81,7 @@ impl Session {
     /// The command may still be running. Sessions without a pid are assumed
     /// finished.
     pub fn live(&self) -> bool {
-        if self.done || self.pid <= 0 {
-            return false;
-        }
-        unsafe {
-            if libc::kill(self.pid, 0) == 0 {
-                return true;
-            }
-            *libc::__errno_location() == libc::EPERM
-        }
+        live(self.done, self.pid)
     }
 
     pub fn short_id(&self) -> &str {
@@ -170,19 +163,8 @@ impl Session {
         let _ = fs::remove_file(self.dir.join("progress"));
     }
 
-    /// Deletes the session and its backups.
-    ///
-    /// The rename comes first: a session whose writer is still running
-    /// recreates files as fast as `remove_dir_all` unlinks them, and the
-    /// removal then fails with "directory not empty" having destroyed most
-    /// of it. Renaming takes the tree out from under the writer in one step.
     pub fn remove(&self) -> io::Result<()> {
-        let doomed = PathBuf::from(format!("{}{REMOVING_SUFFIX}", self.dir.display()));
-        let _ = fs::remove_dir_all(&doomed);
-        match fs::rename(&self.dir, &doomed) {
-            Ok(()) => fs::remove_dir_all(&doomed),
-            Err(_) => fs::remove_dir_all(&self.dir),
-        }
+        remove_dir(&self.dir)
     }
 
     pub fn size(&self) -> u64 {
@@ -190,19 +172,36 @@ impl Session {
     }
 }
 
+/// Deletes a session and its backups.
+///
+/// The rename comes first: a session whose writer is still running
+/// recreates files as fast as `remove_dir_all` unlinks them, and the
+/// removal then fails with "directory not empty" having destroyed most
+/// of it. Renaming takes the tree out from under the writer in one step.
+fn remove_dir(dir: &Path) -> io::Result<()> {
+    let doomed = PathBuf::from(format!("{}{REMOVING_SUFFIX}", dir.display()));
+    let _ = fs::remove_dir_all(&doomed);
+    match fs::rename(dir, &doomed) {
+        Ok(()) => fs::remove_dir_all(&doomed),
+        Err(_) => fs::remove_dir_all(dir),
+    }
+}
+
 fn read_string(path: &Path) -> Option<String> {
     fs::read_to_string(path).ok().map(|s| s.trim().to_string())
 }
 
-pub fn load(dir: &Path) -> io::Result<Session> {
-    let id = dir
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let mut s = Session {
-        id,
-        dir: dir.to_path_buf(),
-        cmd: read_string(&dir.join("cmd")).unwrap_or_default(),
+struct Flags {
+    undone: bool,
+    undone_at: Option<SystemTime>,
+    done: bool,
+    pid: i32,
+    degraded: Option<String>,
+    pinned: bool,
+}
+
+fn read_flags(dir: &Path) -> Flags {
+    let mut f = Flags {
         undone: false,
         undone_at: None,
         done: dir.join("done").exists(),
@@ -211,31 +210,213 @@ pub fn load(dir: &Path) -> io::Result<Session> {
             .unwrap_or(0),
         degraded: read_string(&dir.join("degraded")).filter(|d| !d.is_empty()),
         pinned: dir.join("pinned").exists(),
-        entries: Vec::new(),
     };
     if let Ok(meta) = fs::metadata(dir.join("undone")) {
-        s.undone = true;
-        s.undone_at = meta.modified().ok();
+        f.undone = true;
+        f.undone_at = meta.modified().ok();
         // Markers written before undo recorded a time are empty; their mtime
         // is the fallback and says the same thing.
         if let Some(body) = read_string(&dir.join("undone")) {
             if let Some(t) = util::parse_rfc3339(&body) {
-                s.undone_at = Some(t);
+                f.undone_at = Some(t);
             }
         }
     }
+    f
+}
+
+fn id_of(dir: &Path) -> String {
+    dir.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
+pub fn load(dir: &Path) -> io::Result<Session> {
+    let f = read_flags(dir);
+    let mut entries = Vec::new();
     match journal::read(&dir.join("journal")) {
-        Ok(entries) => s.entries = entries,
+        Ok(v) => entries = v,
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(e),
     }
-    Ok(s)
+    Ok(Session {
+        id: id_of(dir),
+        dir: dir.to_path_buf(),
+        cmd: read_string(&dir.join("cmd")).unwrap_or_default(),
+        undone: f.undone,
+        undone_at: f.undone_at,
+        done: f.done,
+        pid: f.pid,
+        degraded: f.degraded,
+        pinned: f.pinned,
+        entries,
+    })
 }
 
-/// Newest first. Session ids are sortable timestamps, so a name sort is a
-/// time sort.
-pub fn list() -> io::Result<Vec<Session>> {
-    let dirs = match fs::read_dir(root()) {
+/// A session without its journal: what `list` and `log` need, built from
+/// the index instead of parsing every journal and walking every `data/`.
+#[derive(Clone, Debug)]
+pub struct Meta {
+    pub id: String,
+    pub dir: PathBuf,
+    pub cmd: String,
+    pub undone: bool,
+    pub undone_at: Option<SystemTime>,
+    pub done: bool,
+    pub pid: i32,
+    pub degraded: Option<String>,
+    pub pinned: bool,
+    pub changes: usize,
+    pub bytes: u64,
+}
+
+impl Meta {
+    pub fn short_id(&self) -> &str {
+        &self.id[..self.id.len().min(14)]
+    }
+
+    pub fn when(&self) -> String {
+        util::format_id_time(&self.id)
+    }
+
+    pub fn started(&self) -> Option<SystemTime> {
+        let secs: u64 = self.id.get(..10)?.parse().ok()?;
+        Some(UNIX_EPOCH + Duration::from_secs(secs))
+    }
+
+    pub fn live(&self) -> bool {
+        live(self.done, self.pid)
+    }
+
+    pub fn has_progress(&self) -> bool {
+        self.dir.join("progress").exists()
+    }
+
+    pub fn size(&self) -> u64 {
+        self.bytes
+    }
+
+    pub fn load(&self) -> io::Result<Session> {
+        load(&self.dir)
+    }
+
+    pub fn remove(&self) -> io::Result<()> {
+        remove_dir(&self.dir)
+    }
+}
+
+fn live(done: bool, pid: i32) -> bool {
+    if done || pid <= 0 {
+        return false;
+    }
+    unsafe {
+        if libc::kill(pid, 0) == 0 {
+            return true;
+        }
+        *libc::__errno_location() == libc::EPERM
+    }
+}
+
+/// Cached `changes`/`bytes` per session, valid while the journal and `data/`
+/// are untouched. Flags that change without touching either (`undone`,
+/// `pinned`) are read from disk on every listing.
+fn index_path() -> PathBuf {
+    data_dir().join("index")
+}
+
+#[derive(Clone, Copy)]
+struct Cached {
+    changes: usize,
+    bytes: u64,
+    journal_mtime: u64,
+    journal_size: u64,
+    data_mtime: u64,
+}
+
+fn nanos(t: SystemTime) -> u64 {
+    t.duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs().saturating_mul(1_000_000_000) + u64::from(d.subsec_nanos()))
+        .unwrap_or(0)
+}
+
+fn stamp(dir: &Path) -> (u64, u64, u64) {
+    let (mtime, size) = match fs::metadata(dir.join("journal")) {
+        Ok(m) => (m.modified().map(nanos).unwrap_or(0), m.len()),
+        Err(_) => (0, 0),
+    };
+    let data = fs::metadata(dir.join("data"))
+        .and_then(|m| m.modified())
+        .map(nanos)
+        .unwrap_or(0);
+    (mtime, size, data)
+}
+
+fn num<T: std::str::FromStr>(b: &[u8]) -> Option<T> {
+    std::str::from_utf8(b).ok()?.trim().parse().ok()
+}
+
+fn read_index() -> HashMap<String, (String, Cached)> {
+    let mut map = HashMap::new();
+    let Ok(body) = fs::read(index_path()) else {
+        return map;
+    };
+    for line in body.split(|&b| b == b'\n') {
+        let f: Vec<&[u8]> = line.split(|&b| b == b'\t').collect();
+        if f.len() != 7 || f[0].is_empty() {
+            continue;
+        }
+        let (Some(changes), Some(bytes), Some(jm), Some(js), Some(dm)) =
+            (num(f[2]), num(f[3]), num(f[4]), num(f[5]), num(f[6]))
+        else {
+            continue;
+        };
+        map.insert(
+            String::from_utf8_lossy(f[0]).into_owned(),
+            (
+                String::from_utf8_lossy(&journal::decode(f[1])).into_owned(),
+                Cached {
+                    changes,
+                    bytes,
+                    journal_mtime: jm,
+                    journal_size: js,
+                    data_mtime: dm,
+                },
+            ),
+        );
+    }
+    map
+}
+
+fn write_index(entries: &HashMap<String, (String, Cached)>) -> io::Result<()> {
+    let mut ids: Vec<&String> = entries.keys().collect();
+    ids.sort_unstable();
+    let mut body = Vec::new();
+    for id in ids {
+        let (cmd, c) = &entries[id];
+        let mut cmd_field = Vec::new();
+        journal::encode_field(&mut cmd_field, cmd.as_bytes());
+        body.extend_from_slice(id.as_bytes());
+        body.push(b'\t');
+        body.extend_from_slice(&cmd_field);
+        body.extend_from_slice(
+            format!(
+                "\t{}\t{}\t{}\t{}\t{}\n",
+                c.changes, c.bytes, c.journal_mtime, c.journal_size, c.data_mtime
+            )
+            .as_bytes(),
+        );
+    }
+    let path = index_path();
+    let tmp = path.with_extension("tmp");
+    fs::write(&tmp, &body)?;
+    fs::rename(&tmp, &path)
+}
+
+/// Newest first, from the index; only sessions whose journal or `data/`
+/// changed since the last listing are re-read.
+pub fn list_meta() -> io::Result<Vec<Meta>> {
+    let root = root();
+    let dirs = match fs::read_dir(&root) {
         Ok(d) => d,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(e),
@@ -250,9 +431,72 @@ pub fn list() -> io::Result<Vec<Session>> {
         .collect();
     names.sort_unstable();
     names.reverse();
-    Ok(names
-        .iter()
-        .filter_map(|n| load(&root().join(n)).ok())
+
+    let cached = read_index();
+    let mut fresh: HashMap<String, (String, Cached)> = HashMap::new();
+    let mut out = Vec::with_capacity(names.len());
+    let mut dirty = false;
+    for name in names {
+        let dir = root.join(&name);
+        let f = read_flags(&dir);
+        let (jm, js, dm) = stamp(&dir);
+        let hit = cached
+            .get(&name)
+            .filter(|(_, c)| c.journal_mtime == jm && c.journal_size == js && c.data_mtime == dm);
+        let (cmd, changes, bytes) = match hit {
+            Some((cmd, c)) => (cmd.clone(), c.changes, c.bytes),
+            None => {
+                let entries = match journal::read(&dir.join("journal")) {
+                    Ok(v) => v,
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
+                    Err(e) => return Err(e),
+                };
+                dirty = true;
+                (
+                    read_string(&dir.join("cmd")).unwrap_or_default(),
+                    entries.len(),
+                    dir_size(&dir),
+                )
+            }
+        };
+        fresh.insert(
+            name.clone(),
+            (
+                cmd.clone(),
+                Cached {
+                    changes,
+                    bytes,
+                    journal_mtime: jm,
+                    journal_size: js,
+                    data_mtime: dm,
+                },
+            ),
+        );
+        out.push(Meta {
+            id: name,
+            dir,
+            cmd,
+            undone: f.undone,
+            undone_at: f.undone_at,
+            done: f.done,
+            pid: f.pid,
+            degraded: f.degraded,
+            pinned: f.pinned,
+            changes,
+            bytes,
+        });
+    }
+    if dirty || fresh.len() != cached.len() {
+        let _ = write_index(&fresh);
+    }
+    Ok(out)
+}
+
+/// Newest first, fully loaded.
+pub fn list() -> io::Result<Vec<Session>> {
+    Ok(list_meta()?
+        .into_iter()
+        .filter_map(|m| m.load().ok())
         .collect())
 }
 
@@ -264,20 +508,20 @@ pub fn get(id: &str) -> io::Result<Session> {
             return Ok(s);
         }
     }
-    let mut matches = list()?.into_iter().filter(|s| s.id.starts_with(id));
-    let first = matches.next();
-    if first.is_some() && matches.next().is_none() {
-        return Ok(first.unwrap());
+    let mut matches = list_meta()?.into_iter().filter(|m| m.id.starts_with(id));
+    match (matches.next(), matches.next()) {
+        (Some(m), None) => m.load(),
+        _ => Err(io::Error::new(io::ErrorKind::NotFound, "no such session")),
     }
-    Err(io::Error::new(io::ErrorKind::NotFound, "no such session"))
 }
 
 /// The most recent session with changes that has not been undone.
 pub fn latest() -> io::Result<Session> {
-    list()?
+    list_meta()?
         .into_iter()
-        .find(|s| !s.entries.is_empty() && !s.undone)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "nothing to undo"))
+        .find(|m| m.changes > 0 && !m.undone)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "nothing to undo"))?
+        .load()
 }
 
 /// The session that was undone most recently, which is the one a bare
@@ -287,13 +531,12 @@ pub fn latest() -> io::Result<Session> {
 /// in a row the second undo targets the older command, so the session you
 /// just undid is the older one.
 pub fn latest_undone() -> io::Result<Session> {
-    let all = list()?;
-    let mut best: Option<Session> = None;
-    for s in all {
-        if s.entries.is_empty() || !s.undone {
+    let mut best: Option<Meta> = None;
+    for m in list_meta()? {
+        if m.changes == 0 || !m.undone {
             continue;
         }
-        let better = match (&best, s.undone_at) {
+        let better = match (&best, m.undone_at) {
             (None, _) => true,
             (Some(b), Some(t)) => match b.undone_at {
                 Some(bt) => t > bt,
@@ -302,28 +545,35 @@ pub fn latest_undone() -> io::Result<Session> {
             (Some(_), None) => false,
         };
         if better {
-            best = Some(s);
+            best = Some(m);
         }
     }
-    best.ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "nothing to redo"))
+    best.ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "nothing to redo"))?
+        .load()
 }
 
 /// The newest `n` sessions with changes that have not been undone, newest
 /// first. This is the set `undo undo <n>` walks.
 pub fn recent(n: usize) -> io::Result<Vec<Session>> {
-    Ok(list()?
+    let metas: Vec<Meta> = list_meta()?
         .into_iter()
-        .filter(|s| !s.entries.is_empty() && !s.undone)
+        .filter(|m| m.changes > 0 && !m.undone)
         .take(n)
-        .collect())
+        .collect();
+    let mut out = Vec::with_capacity(metas.len());
+    for m in metas {
+        out.push(m.load()?);
+    }
+    Ok(out)
 }
 
 /// The newest session protected from `gc`, for a bare `undo unpin`.
 pub fn latest_pinned() -> io::Result<Session> {
-    list()?
+    list_meta()?
         .into_iter()
-        .find(|s| s.pinned)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no pinned session"))
+        .find(|m| m.pinned)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no pinned session"))?
+        .load()
 }
 
 pub fn create(cmd: &str) -> io::Result<Session> {
@@ -392,26 +642,29 @@ pub fn gc(keep: usize, max_bytes: u64, protect: &[String]) -> io::Result<usize> 
     let mut removed = 0;
     let mut kept = 0;
     let mut total = 0u64;
-    for s in list()? {
-        if s.live() || s.pinned || s.has_progress() || protect.iter().any(|id| id == &s.id) {
+    for m in list_meta()? {
+        if m.live() || m.pinned || m.has_progress() || protect.iter().any(|id| id == &m.id) {
             continue;
         }
-        if s.entries.is_empty() {
-            if s.remove().is_ok() {
+        if m.changes == 0 {
+            if m.remove().is_ok() {
                 removed += 1;
             }
             continue;
         }
         kept += 1;
-        total += s.size();
+        total += m.bytes;
         if kept == 1 {
             continue;
         }
         if kept > keep || total > max_bytes {
-            if s.remove().is_ok() {
+            if m.remove().is_ok() {
                 removed += 1;
             }
         }
+    }
+    if removed > 0 {
+        let _ = fs::remove_file(index_path());
     }
     Ok(removed)
 }

@@ -9,4 +9,4 @@ pub mod util;
 
 pub use journal::{Entry, Op};
 pub use restore::{Direction, Options, Outcome};
-pub use session::Session;
+pub use session::{Meta, Session};

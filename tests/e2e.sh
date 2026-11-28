@@ -421,6 +421,28 @@ UNDO_KEEP=1 "$bin" gc >/dev/null 2>&1
 [[ ! -d $UNDO_DATA_DIR/sessions/$old ]] && ok "gc drops it once the record is gone" || no "gc drops it once the record is gone"
 export UNDO_DATA_DIR=$old_store
 
+echo "== index =="
+store=$work/index-store
+export UNDO_DATA_DIR=$store
+c=$(fresh)
+printf 'one\n' >"$c/one"
+run "$c" 'rm one' >/dev/null 2>&1
+printf 'two\n' >"$c/two"
+run "$c" 'rm two' >/dev/null 2>&1
+first=$("$bin" list)
+[[ -f $store/index && $(wc -l <"$store/index") -eq 2 ]] && ok "list writes one index line per session" || no "list writes one index line per session"
+before=$(stat -c %y "$store/index")
+"$bin" list >/dev/null
+[[ $(stat -c %y "$store/index") == "$before" ]] && ok "a warm list leaves the index alone" || no "a warm list leaves the index alone"
+rm -f "$store/index"
+[[ $("$bin" list) == "$first" ]] && ok "list rebuilds a missing index" || no "list rebuilds a missing index"
+printf 'junk\n' >"$store/index"
+[[ $("$bin" list) == "$first" ]] && ok "list survives a corrupt index" || no "list survives a corrupt index"
+[[ $(wc -l <"$store/index") -eq 2 ]] && ok "the corrupt index is rewritten" || no "the corrupt index is rewritten"
+"$bin" -y >/dev/null 2>&1
+[[ $("$bin" list | head -1) == u* ]] && ok "a flag change bypasses the cached fields" || no "a flag change bypasses the cached fields"
+export UNDO_DATA_DIR=$old_store
+
 echo
 if [[ $fails -eq 0 ]]; then
     echo "all tests passed"

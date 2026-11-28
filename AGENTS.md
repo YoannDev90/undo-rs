@@ -55,3 +55,7 @@ Everything in `crates/undo-shim` runs inside someone else's libc call:
   as u64) before each entry, and `gc` keeps any session that has one. A resume
   assumes the in-flight entry landed; never turn that into a re-apply, since
   `mod` and `exchange` swap back instead of forward.
+- `index` at the store root is a cache, never a source of truth: its entries
+  are validated against the journal's mtime+size and the `data/` mtime, and
+  everything else (`undone`, `pinned`, `done`, `degraded`) is read from disk
+  on each listing. Treat a read failure or a malformed line as a miss.

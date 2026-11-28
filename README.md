@@ -58,7 +58,9 @@ implemented, with `-n/--dry-run`, `-y/--yes`, `--force` and `--json`.
 
 A full undo or redo that is interrupted resumes where it stopped: the next
 run picks up at the change after the one that was in flight, and `gc` leaves
-half-replayed sessions alone.
+half-replayed sessions alone. `undo list` and `undo log` are served from a
+small index at the store root, so a store with hundreds of sessions stays a
+directory scan instead of a journal parse per session.
 
 Not ported (yet): `upgrade`, `uninstall`, the install script, completions,
 packaging, and the website. None of them are interesting for a port; see
@@ -113,8 +115,10 @@ $UNDO_DATA_DIR/sessions/           (mode 0700)
     ├── undone     RFC3339 time of the last undo
     ├── pinned     marker: `undo gc` leaves this session alone
     ├── degraded   why recording stopped, if it did
+    ├── progress   how far an interrupted undo got (see crash safety)
     └── budget     bytes stored so far, shared by the whole session
 
+$UNDO_DATA_DIR/index              cache behind `undo list` and `undo log`
 $UNDO_DATA_DIR/checkpoints/        (mode 0700)
 └── before-cleanup                 session id named by `undo checkpoint`
 ```
@@ -122,7 +126,8 @@ $UNDO_DATA_DIR/checkpoints/        (mode 0700)
 The journal and the session layout are the original's format, byte for byte:
 `undo list`, `undo show` and `undo` from the Go implementation read a store
 written by this one and the other way round. Only `budget` differs (see
-below), and `checkpoints/` is ours: the Go CLI does not look at it.
+below), and `checkpoints/`, `progress` and `index` are ours: the Go CLI does
+not look at them, and deleting `index` costs one slower listing.
 
 ## Crates
 
@@ -198,7 +203,9 @@ exit-code passthrough, `--json`, `log --since/--limit`, `pin` surviving `gc`,
 and `run --json`, then the MCP handshake, tool listing, a dry-run, a revert,
 an unknown tool, and checkpoint/restore through the server. It also
 simulates a crash mid-undo and checks that the next `undo` resumes at the
-right change, plus `gc` keeping a session with a progress record.
+right change, plus `gc` keeping a session with a progress record. It also
+checks the `list`/`log` index: written, left alone when warm, rebuilt when
+missing or corrupt, and bypassed for flags like `undone`.
 
 Then add the hook for your shell and open a new terminal:
 
@@ -289,12 +296,18 @@ session and every newer command still applied, and `undo gc` keeps
 checkpointed sessions. What is left is a policy for checkpoints themselves:
 an expiry, or a `undo checkpoint --list --json` for scripts.
 
-**6. An index for `list` and `log`.** Both walk every session directory. One
-append-only index file with `(id, cmd, changes, bytes, undone)` makes it a
-single read at any store size, and it is what a TUI would want anyway.
-Writing it from the CLI alone is not enough: the shell hook creates sessions
-inside the shim, so the writer has to live there or the index has to be
-rebuilt from directory mtimes.
+**6. An index for `list` and `log`.** In, as a cache rather than a source of
+truth: `index` at the store root records `(id, cmd, changes, bytes)` per
+session, keyed by the journal's mtime and size plus the `data/` mtime. A
+listing is then a directory scan, one small read per session for the flags
+that change without touching either (`undone`, `pinned`, `done`), and a
+journal parse plus a `data/` walk only for sessions that moved. On a store
+of 800 sessions with 40 changes each, `undo log` went from 172 ms to 27 ms
+and `undo list` from 55 ms to 28 ms; the first listing after the cache is
+cold pays for both, at 175 ms. It is always safe to delete `index`, and
+`gc` drops it after removing sessions. What would still help is a writer in
+the shim, which would make the cache unnecessary for the sessions the shell
+hook creates; that is not worth the allocator-free constraint today.
 
 **7. Agent integration.** `undo run --json` and `undo mcp` are in. What is
 missing is the reverse direction: a `undo_run` tool that captures a command

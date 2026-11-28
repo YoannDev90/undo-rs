@@ -15,7 +15,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use undo_core::checkpoint;
 use undo_core::config;
 use undo_core::restore::{self, Direction, Options, Outcome};
-use undo_core::session::{self as sess, Session};
+use undo_core::session::{self as sess, Meta, Session};
 use undo_core::{Op, util};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -330,12 +330,12 @@ fn cmd_apply(s: &Session, dir: Direction, opts: &Options, yes: bool) -> i32 {
 
 // ------------------------------------------------------------- listing
 
-fn session_json(s: &Session) -> String {
+fn session_json(s: &Meta) -> String {
     format!(
         "{{\"id\":{},\"command\":{},\"changes\":{},\"bytes\":{},\"pinned\":{},\"undone\":{},\"degraded\":{}}}",
         jstr(&s.id),
         jstr(&s.cmd),
-        s.entries.len(),
+        s.changes,
         s.size(),
         s.pinned,
         s.undone,
@@ -347,7 +347,7 @@ fn session_json(s: &Session) -> String {
 }
 
 fn cmd_list(json: bool) -> i32 {
-    let sessions = match sess::list() {
+    let sessions = match sess::list_meta() {
         Ok(s) => s,
         Err(e) => {
             eprintln!("undo: {e}");
@@ -357,7 +357,7 @@ fn cmd_list(json: bool) -> i32 {
     if json {
         let items: Vec<String> = sessions
             .iter()
-            .filter(|s| !s.entries.is_empty())
+            .filter(|s| s.changes > 0)
             .map(session_json)
             .collect();
         println!("[{}]", items.join(","));
@@ -365,7 +365,7 @@ fn cmd_list(json: bool) -> i32 {
     }
     let mut shown = 0;
     for s in &sessions {
-        if s.entries.is_empty() {
+        if s.changes == 0 {
             continue;
         }
         shown += 1;
@@ -383,7 +383,7 @@ fn cmd_list(json: bool) -> i32 {
             "{mark} {}  {}  {}  {}",
             s.short_id(),
             s.when(),
-            changes(s.entries.len()),
+            changes(s.changes),
             cmd
         );
     }
@@ -428,7 +428,7 @@ fn cmd_log(args: &[String], json: bool) -> i32 {
             }
         }
     }
-    let sessions = match sess::list() {
+    let sessions = match sess::list_meta() {
         Ok(s) => s,
         Err(e) => {
             eprintln!("undo: {e}");
@@ -442,9 +442,9 @@ fn cmd_log(args: &[String], json: bool) -> i32 {
             .as_secs();
         now.saturating_sub(d.as_secs())
     });
-    let mut shown: Vec<&Session> = sessions
+    let mut shown: Vec<&Meta> = sessions
         .iter()
-        .filter(|s| !s.entries.is_empty())
+        .filter(|s| s.changes > 0)
         .filter(|s| {
             cutoff.is_none_or(|c| {
                 s.id.get(..10)
@@ -479,7 +479,7 @@ fn cmd_log(args: &[String], json: bool) -> i32 {
             "[{pin}{state}]  {}  {}  {}  {:>9}  {}",
             s.short_id(),
             s.when(),
-            changes(s.entries.len()),
+            changes(s.changes),
             util::human_bytes(s.size()),
             truncate(&s.cmd, 60)
         );
@@ -666,10 +666,11 @@ fn cmd_restore(args: &[String], opts: &Options, yes: bool) -> i32 {
         eprintln!("undo: checkpoint {name:?} points at a session that is gone");
         return 1;
     }
-    let targets: Vec<Session> = match sess::list() {
+    let targets: Vec<Session> = match sess::list_meta() {
         Ok(all) => all
             .into_iter()
-            .filter(|s| s.id.as_str() >= c.id.as_str() && !s.entries.is_empty() && !s.undone)
+            .filter(|m| m.id.as_str() >= c.id.as_str() && m.changes > 0 && !m.undone)
+            .filter_map(|m| m.load().ok())
             .collect(),
         Err(e) => {
             eprintln!("undo: {e}");
@@ -913,7 +914,7 @@ fn cmd_gc(auto: bool) -> i32 {
 }
 
 fn cmd_purge(yes: bool, force: bool) -> i32 {
-    let sessions = match sess::list() {
+    let sessions = match sess::list_meta() {
         Ok(s) => s,
         Err(e) => {
             eprintln!("undo: {e}");
@@ -1225,18 +1226,14 @@ fn parse_selection(input: &str, max: usize) -> Result<Vec<bool>, String> {
 }
 
 fn cmd_interactive(opts: &Options, yes: bool) -> i32 {
-    let all = match sess::list() {
+    let all = match sess::list_meta() {
         Ok(s) => s,
         Err(e) => {
             eprintln!("undo: {e}");
             return 1;
         }
     };
-    let sessions: Vec<&Session> = all
-        .iter()
-        .filter(|s| !s.entries.is_empty())
-        .take(15)
-        .collect();
+    let sessions: Vec<&Meta> = all.iter().filter(|s| s.changes > 0).take(15).collect();
     if sessions.is_empty() {
         eprintln!("undo: nothing to undo");
         return 1;
@@ -1248,7 +1245,7 @@ fn cmd_interactive(opts: &Options, yes: bool) -> i32 {
             i + 1,
             mark,
             s.when(),
-            changes(s.entries.len()),
+            changes(s.changes),
             truncate(&s.cmd, 55)
         );
     }
@@ -1265,7 +1262,13 @@ fn cmd_interactive(opts: &Options, yes: bool) -> i32 {
             }
         }
     };
-    let s = sessions[idx - 1];
+    let s = match sessions[idx - 1].load() {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("undo: {e}");
+            return 1;
+        }
+    };
 
     let (dir, verb) = if s.undone {
         println!("\nthis session is undone; selecting it will re-apply the changes");
@@ -1299,13 +1302,13 @@ fn cmd_interactive(opts: &Options, yes: bool) -> i32 {
     }
 
     if opts.only.is_none() {
-        opts = with_resume(s, dir, &opts);
+        opts = with_resume(&s, dir, &opts);
     }
     if !opts.dry_run && !yes && !confirm(&format!("{verb}? [y/N] ")) {
         println!("aborted");
         return 0;
     }
-    match restore::run(s, dir, &opts) {
+    match restore::run(&s, dir, &opts) {
         Ok(res) => {
             report(&res, &opts, dir);
             0
