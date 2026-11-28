@@ -685,6 +685,26 @@ UNDO_MAX_STORE=96000 "$bin" gc >/dev/null 2>&1
 [[ $( ( cd "$c" && "$bin" list ) | wc -l ) -eq 2 ]] && ok "the size cap counts a shared inode once" || no "the size cap counts a shared inode once"
 export UNDO_DATA_DIR=$old_store
 
+echo "== sparse files in the store =="
+old_store=$UNDO_DATA_DIR
+export UNDO_DATA_DIR=$work/sparse-store
+c=$(fresh)
+truncate -s 1M "$c/hole.bin"
+printf 'DATA' | dd of="$c/hole.bin" bs=1 seek=524288 conv=notrunc status=none
+cp -p "$c/hole.bin" "$work/hole.bak"
+run "$c" 'truncate -s 2M hole.bin'
+blob=$(find "$UNDO_DATA_DIR/blobs" -type f | head -1)
+[[ -n $blob && $(stat -c %s "$blob") -eq 1048576 ]] && ok "a sparse file is stored" || no "a sparse file is stored"
+[[ $(stat -c %b "$blob") -lt 64 ]] && ok "and stored sparse ($(stat -c %b "$blob") blocks for 1 MiB)" || no "and stored sparse"
+undo "$c"
+[[ $(stat -c %s "$c/hole.bin" 2>/dev/null) -eq 1048576 ]] && ok "undo restores the size" || no "undo restores the size"
+[[ $(stat -c %b "$c/hole.bin" 2>/dev/null) -lt 64 ]] && ok "undo gives the holes back" || no "undo gives the holes back"
+cmp -s "$c/hole.bin" "$work/hole.bak" && ok "with the same bytes" || no "with the same bytes"
+cp --sparse=never "$work/hole.bak" "$c/dense.bin"
+run "$c" 'truncate -s 3M dense.bin'
+[[ $(find "$UNDO_DATA_DIR/blobs" -type f | wc -l) -eq 2 ]] && ok "a dense twin does not share a sparse blob" || no "a dense twin does not share a sparse blob"
+export UNDO_DATA_DIR=$old_store
+
 echo "== shell =="
 old_store=$UNDO_DATA_DIR
 export UNDO_DATA_DIR=$work/shell-store

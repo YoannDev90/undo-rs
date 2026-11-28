@@ -1387,7 +1387,9 @@ fn blob_stats() -> (usize, u64, usize) {
             };
             if md.is_file() {
                 n += 1;
-                bytes += md.len();
+                // what the blob occupies, not its logical size: a sparse
+                // blob holds a 1 GiB file in a few kilobytes
+                bytes += md.blocks() * 512;
                 if md.nlink() == 1 {
                     orphaned += 1;
                 }

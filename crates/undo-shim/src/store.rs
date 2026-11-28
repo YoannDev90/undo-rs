@@ -514,10 +514,10 @@ fn copy_file(src: &[u8; PMAX], dst: &[u8; PMAX], st: &libc::stat) -> Option<bool
     // dense files that make up most of a store.
     // A blob is created by this process, so it can only carry this
     // process's ownership; a file that belongs to someone else keeps its own
-    // copy (and its sidecar) instead of joining the store.
+    // copy (and its sidecar) instead of joining the store. Sparse files are
+    // welcome: the blob is copied extent by extent, under its own tag.
     let ours = st.st_uid == unsafe { libc::geteuid() } && st.st_gid == unsafe { libc::getegid() };
-    let dense = (st.st_blocks as u64).saturating_mul(512) >= st.st_size.unsigned_abs();
-    if dense && ours {
+    if ours {
         if let Some(new) = crate::blob::store(src, dst, st) {
             return Some(new);
         }

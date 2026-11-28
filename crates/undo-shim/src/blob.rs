@@ -7,6 +7,13 @@
 //! of the inode, `undo gc` finds the entry with a link count of one and
 //! unlinks it.
 //!
+//! Sparse files take part too: the digest covers the logical bytes (holes
+//! hash as zeros) and the name carries a `.s` suffix, so the copy can be
+//! made extent by extent and a hole in the source stays a hole in the blob.
+//! A dense file with the same bytes hashes the same but gets no suffix and
+//! therefore its own blob, because linking it into a sparse session would
+//! allocate what the session deliberately left unallocated.
+//!
 //! Dedup only happens between files that are identical down to mode,
 //! timestamps and extended attributes. A session's backup inode is what
 //! gets swapped back in on undo, so sharing one between two files that
@@ -47,11 +54,18 @@ pub fn store(src: &[u8; PMAX], dst: &[u8; PMAX], st: &libc::stat) -> Option<bool
     let mut tmp = [0u8; PMAX];
     let tmplen = tmp_name(&tdir[..tlen], &mut tmp)?;
 
+    let sparse = is_sparse(st);
     let mut digest = [0u8; 32];
-    copy_hashed(src, &tmp[..tmplen], &mut digest)?;
+    copy_hashed(src, &tmp[..tmplen], st, sparse, &mut digest)?;
 
-    let mut hexbuf = [0u8; 64];
-    hex(&digest, &mut hexbuf);
+    let mut hexbuf = [0u8; 72];
+    hex(&digest, &mut hexbuf[..64]);
+    let mut hlen = 64;
+    if sparse {
+        hexbuf[64] = b'.';
+        hexbuf[65] = b's';
+        hlen = 66;
+    }
 
     let mut sub = [0u8; PMAX];
     let sublen = push(&dir[..dlen], b"/", &mut sub)?;
@@ -60,7 +74,7 @@ pub fn store(src: &[u8; PMAX], dst: &[u8; PMAX], st: &libc::stat) -> Option<bool
 
     let mut blob = [0u8; PMAX];
     let blen = push(&sub[..sublen], b"/", &mut blob)?;
-    let blen = push_in(&mut blob, blen, &hexbuf)?;
+    let blen = push_in(&mut blob, blen, &hexbuf[..hlen])?;
     let blob = &blob[..blen];
 
     // A source that is already a link into the store (a file an earlier undo
@@ -169,10 +183,22 @@ fn rename(from: &[u8], to: &[u8]) -> Option<()> {
         .then_some(())
 }
 
+/// A file whose allocation is smaller than its size has holes.
+fn is_sparse(st: &libc::stat) -> bool {
+    (st.st_blocks as u64).saturating_mul(512) < st.st_size.unsigned_abs()
+}
+
 /// Copies `src` into `tmp` while hashing it, so a content that is already
 /// stored costs one read and a discarded temp file rather than a second
-/// copy the session keeps.
-fn copy_hashed(src: &[u8; PMAX], tmp: &[u8], digest: &mut [u8; 32]) -> Option<()> {
+/// copy the session keeps. Sparse files are copied extent by extent and
+/// hashed over their logical bytes, without ever writing the holes.
+fn copy_hashed(
+    src: &[u8; PMAX],
+    tmp: &[u8],
+    st: &libc::stat,
+    sparse: bool,
+    digest: &mut [u8; 32],
+) -> Option<()> {
     let real_open = crate::real_sym!(
         b"open\0",
         unsafe extern "C" fn(*const c_char, c_int, ...) -> c_int
@@ -200,9 +226,23 @@ fn copy_hashed(src: &[u8; PMAX], tmp: &[u8], digest: &mut [u8; 32]) -> Option<()
     }
 
     let mut h = Sha256::new();
-    let mut buf = [0u8; 1 << 16];
+    let mut buf = [0u8; 1 << 15];
+    let ok = if sparse {
+        (unsafe { libc::ftruncate(out_fd, st.st_size) }) == 0
+            && copy_sparse_hashed(in_fd, out_fd, st.st_size, &mut buf, &mut h)
+    } else {
+        copy_dense_hashed(in_fd, out_fd, &mut buf, &mut h)
+    };
+    unsafe {
+        libc::close(in_fd);
+        libc::close(out_fd);
+    }
+    ok.then(|| *digest = h.finish())
+}
+
+fn copy_dense_hashed(in_fd: c_int, out_fd: c_int, buf: &mut [u8], h: &mut Sha256) -> bool {
     let mut off = 0u64;
-    let ok = loop {
+    loop {
         let n = unsafe {
             libc::pread(
                 in_fd,
@@ -238,12 +278,71 @@ fn copy_hashed(src: &[u8; PMAX], tmp: &[u8], digest: &mut [u8; 32]) -> Option<()
             break false;
         }
         off += n as u64;
-    };
-    unsafe {
-        libc::close(in_fd);
-        libc::close(out_fd);
     }
-    ok.then(|| *digest = h.finish())
+}
+
+/// Walks the data extents, hashes them, and hashes the holes as zeros
+/// without reading or writing them.
+fn copy_sparse_hashed(
+    in_fd: c_int,
+    out_fd: c_int,
+    size: libc::off_t,
+    buf: &mut [u8],
+    h: &mut Sha256,
+) -> bool {
+    let zeros = [0u8; 4096];
+    let mut pos: libc::off_t = 0;
+    while pos < size {
+        let data = unsafe { libc::lseek(in_fd, pos, libc::SEEK_DATA) };
+        if data < 0 {
+            if errno() != libc::ENXIO {
+                return false;
+            }
+            feed_zeros(h, &zeros, size - pos);
+            return true;
+        }
+        let hole = unsafe { libc::lseek(in_fd, data, libc::SEEK_HOLE) };
+        if hole < 0 {
+            return false;
+        }
+        feed_zeros(h, &zeros, data - pos);
+        let mut off = data;
+        while off < hole {
+            let want = ((hole - off) as usize).min(buf.len());
+            let n = unsafe { libc::pread(in_fd, buf.as_mut_ptr() as *mut c_void, want, off) };
+            if n <= 0 {
+                return false;
+            }
+            let n = n as usize;
+            h.update(&buf[..n]);
+            let mut done = 0usize;
+            while done < n {
+                let w = unsafe {
+                    libc::pwrite(
+                        out_fd,
+                        buf[done..].as_ptr() as *const c_void,
+                        n - done,
+                        off + done as libc::off_t,
+                    )
+                };
+                if w <= 0 {
+                    return false;
+                }
+                done += w as usize;
+            }
+            off += n as libc::off_t;
+        }
+        pos = hole;
+    }
+    true
+}
+
+fn feed_zeros(h: &mut Sha256, zeros: &[u8], mut n: libc::off_t) {
+    while n > 0 {
+        let take = (n as usize).min(zeros.len());
+        h.update(&zeros[..take]);
+        n -= take as libc::off_t;
+    }
 }
 
 fn set_meta(src: &[u8; PMAX], tmp: &[u8], st: &libc::stat) -> bool {
@@ -349,7 +448,7 @@ fn xattrs_equal(a: &[u8], b: &[u8]) -> bool {
     true
 }
 
-fn hex(digest: &[u8; 32], out: &mut [u8; 64]) {
+fn hex(digest: &[u8; 32], out: &mut [u8]) {
     for (i, b) in digest.iter().enumerate() {
         out[i * 2] = HEX[usize::from(b >> 4)];
         out[i * 2 + 1] = HEX[usize::from(b & 0x0f)];
