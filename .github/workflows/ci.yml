@@ -140,3 +140,16 @@ jobs:
           sudo apt-get install -y --no-install-recommends zsh fish
       - name: Completions
         run: bash tests/completions.sh
+
+  # bootstrap.sh is what a machine with nothing runs, so the containers are
+  # the test: apk and apt disagree about how to be asked, and an Alpine box
+  # needs libgcc that its base image does not have.
+  bootstrap:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build, for the tarball the last case serves
+        run: cargo build --release --locked
+      - name: Dry runs, then Alpine and Debian for real
+        run: bash tests/bootstrap.sh

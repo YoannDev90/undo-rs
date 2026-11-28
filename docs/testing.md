@@ -10,6 +10,7 @@ make e2e                         # the end-to-end suite against the release buil
 make differential UNDO_C_SHIM=../undo/shim/undo_shim.c   # journal parity with C
 make completions                 # all three shells, asked what they offer
 make musl                        # the whole suite in Alpine, under docker
+make bootstrap                   # the install path, per distribution
 tests/bench.sh                   # what the shim costs, per kind of change
 ```
 
@@ -122,12 +123,27 @@ download, checksum, install, manifest, uninstall, and the refusals (a
 corrupted download, a missing tag, `--version` against a local binary). No
 network, no cargo.
 
+## The install path, per distribution
+
+`tests/bootstrap.sh` has two halves. The first is a `--dry-run` per package
+manager -- apt, dnf, yum, pacman, zypper, apk, xbps -- where the command is
+checked as a string, so a flag added to one family does not silently land in
+another. It also pins the split the script exists for: a release install must
+not mention Rust, and `libgcc` must be there on Alpine and absent on glibc.
+
+The second half runs it for real: `--deps-only` in `alpine:3.24` and `debian:12`
+(twice on Alpine, because a second run is what a user does after a failure),
+then a Debian container with nothing on it that installs a release tarball over
+`file://` and runs `undo --version`. The containers need docker and a network;
+elsewhere the container half skips, except under `CI`, where it fails.
+
 ## CI
 
 `.github/workflows/ci.yml` runs the format check, the unit tests, the end-to-end
 suite, the differential test, the release path, the completions, the whole
-suite again on musl in Alpine (`tests/musl.sh`), and an arm64 build that links
-and runs `--version` under qemu. `release.yml` publishes the tarballs for
+suite again on musl in Alpine (`tests/musl.sh`), an arm64 build that links and
+runs `--version` under qemu, and the install path in Alpine and Debian
+containers (`tests/bootstrap.sh`). `release.yml` publishes the tarballs for
 `x86_64`/`aarch64` on gnu and musl, smoke-tests each binary, and installs the
 published release with `install.sh --version` as its last step.
 

@@ -18,9 +18,14 @@ $ cat x          # back
 ## Install
 
 ```sh
+./bootstrap.sh                                            # any distribution
 ./install.sh --version v0.1.0                             # a published tarball
 cargo build --release && ./install.sh --prefix ~/.local    # from a checkout
 ```
+
+`bootstrap.sh` is for a machine that has nothing yet: it installs the packages
+Debian, Fedora, Arch, openSUSE, Alpine and Void call them, brings Rust when it
+has to build, and hands over to `install.sh`.
 
 Then the hook for your shell, and a new terminal:
 
@@ -31,8 +36,9 @@ echo 'source ~/.local/share/undo/undo.fish' >> ~/.config/fish/config.fish
 undo doctor
 ```
 
-[install.md](docs/install.md) has the tarball layout, installing a musl build
-on Alpine, what `install.sh` writes, and `undo uninstall`.
+[install.md](docs/install.md) has the per-distribution package commands, the
+tarball layout, installing a musl build on Alpine, what `install.sh` writes,
+and `undo uninstall`.
 
 ## Use
 
@@ -101,7 +107,7 @@ file may not set: [configuration.md](docs/configuration.md).
 | [capture.md](docs/capture.md) | what is captured, and what is not |
 | [internals.md](docs/internals.md) | hook, journal, replay, store layout, crates |
 | [design.md](docs/design.md) | why Rust, and where it differs from the original |
-| [install.md](docs/install.md) | build, tarballs, `install.sh`, uninstall, musl |
+| [install.md](docs/install.md) | packages by distribution, tarballs, `install.sh`, uninstall, musl |
 | [testing.md](docs/testing.md) | what each suite covers, and what CI runs |
 | [performance.md](docs/performance.md) | what interception costs, measured |
 | [mcp.md](docs/mcp.md) | the MCP server, its tools and resources |

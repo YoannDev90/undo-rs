@@ -3,7 +3,7 @@ PREFIX ?= $(HOME)/.local
 DESTDIR ?=
 CARGO ?= cargo
 
-.PHONY: all build test e2e differential completions dist release-test musl install uninstall clean
+.PHONY: all build test e2e differential completions bootstrap dist release-test musl install uninstall clean
 
 all: build
 
@@ -13,6 +13,12 @@ build:
 # Needs zsh and fish; the script says so instead of passing quietly.
 completions:
 	bash tests/completions.sh
+
+# The install path for a machine that has nothing: a dry run per package
+# manager, then Alpine and Debian for real. The containers need docker and a
+# network; an air-gapped sandbox needs UNDO_DOCKER_ARGS="--network host".
+bootstrap:
+	bash tests/bootstrap.sh
 
 test:
 	$(CARGO) test

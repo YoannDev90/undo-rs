@@ -19,7 +19,14 @@ points it at the release artifacts.
 
 `tests/release.sh` stages a tarball with `packaging/dist.sh` and installs it
 back through `install.sh --version` over a `file://` base, so the release
-path is covered without a network. Pushing a `v*` tag runs
+path is covered without a network.
+
+`make bootstrap` runs `tests/bootstrap.sh`: a `--dry-run` per package manager
+while checking the exact command as a string, then `bootstrap.sh --deps-only`
+in Alpine and Debian containers, then a full install in Debian from a
+`file://` base. The containers need docker and a network -- a sandbox without
+one needs `UNDO_DOCKER_ARGS="--network host"`, and the test skips rather than
+fails there, except under `CI`. Pushing a `v*` tag runs
 `.github/workflows/release.yml`, which refuses a tag that is not the version
 in `Cargo.toml`, builds each target, and finishes by installing the
 published release the way a user would. A release needs no changelog file:
@@ -39,6 +46,10 @@ published release the way a user would. A release needs no changelog file:
 - `packaging/dist.sh` — stages one release tarball from `target/<triple>/release/`.
 - `install.sh` — the source of truth for what an install contains and for the
   manifest `undo uninstall` reads; `--version <tag>` downloads a release.
+- `bootstrap.sh` — the same install for a machine with nothing: one branch per
+  package manager (apt, dnf, yum, pacman, zypper, apk, xbps) to get the
+  packages, Rust from rustup, then `exec install.sh`. It installs packages and
+  nothing else; the store and the settings are not its business.
 - `README.md` — a front page: what it is, install, the everyday verbs, and a
   link per subject. Reference material lives in `docs/`, one file per subject
   (`commands`, `configuration`, `capture`, `internals`, `design`, `install`,

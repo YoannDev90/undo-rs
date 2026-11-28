@@ -1,5 +1,73 @@
 # Build, install, uninstall
 
+## Any distribution
+
+`bootstrap.sh` is the install path for a machine that has nothing on it yet: it
+reads `/etc/os-release`, installs the packages that are missing, and hands over
+to `install.sh`.
+
+```sh
+./bootstrap.sh                    # this tree: build it, install into ~/.local
+./bootstrap.sh --version v0.1.0   # a published release; no Rust, no build
+./bootstrap.sh --prefix /usr/local
+./bootstrap.sh --deps-only        # the packages, then stop
+./bootstrap.sh --dry-run          # print every command, run none
+```
+
+Two sets of packages, and which one you get is the point of the split:
+
+| Distribution | Manager | Install | Runtime | Build, from source |
+| --- | --- | --- | --- | --- |
+| Debian, Ubuntu, Mint | apt | `apt-get install -y --no-install-recommends` | curl ca-certificates tar coreutils | build-essential |
+| Fedora, RHEL 9+, Rocky | dnf | `dnf install -y --setopt=install_weak_deps=False` | same | gcc glibc-devel |
+| RHEL 7, 8, CentOS | yum | `yum install -y` | same | gcc glibc-devel |
+| Arch, Manjaro | pacman | `pacman -S --needed --noconfirm` | same | gcc |
+| openSUSE, SLES | zypper | `zypper --non-interactive install --no-recommends` | same | gcc glibc-devel |
+| Alpine, postmarketOS | apk | `apk add --no-cache` | same, plus libgcc | gcc musl-dev |
+| Void | xbps | `xbps-install -Sy` | same | base-devel |
+
+The runtime set is what `install.sh --version` needs to download, verify and
+unpack a tarball. `libgcc` rides with it on musl, because the released binary
+links the unwinder dynamically and a base Alpine does not have it -- which is
+otherwise the first thing a new user sees, as `error while loading shared
+libraries`.
+
+Detection reads `ID` and `ID_LIKE` from `/etc/os-release`, so a derivative
+lands on its parent's row without being named (Mint on apt, Rocky on dnf,
+postmarketOS on apk, Artix on pacman). `--pm apt|dnf|yum|pacman|zypper|apk|xbps`
+names one for anything the file does not recognise, and the script falls back
+to the managers it finds in `PATH` before giving up.
+
+Packages go in with `sudo` when the script is not root, with `--no-recommends`
+or the equivalent, never as an upgrade, and with `DEBIAN_FRONTEND=noninteractive`
+on apt so a debconf dialog cannot block a container. Nothing else is touched:
+the store, the settings file and your shell rc files are `install.sh`'s
+business, and `undo uninstall` reverses it.
+
+Rust is the reason the build half is separate. `--rust=rustup` (the default)
+installs a minimal toolchain through rustup when `cargo` is missing;
+`--rust=package` takes the distribution's, which is often older than edition
+2024 allows; `--rust=none` installs nothing and lets you bring your own. The
+workspace names `rust-version = "1.85"`, so even the distribution package fails
+with "requires rustc 1.85" instead of on the first piece of syntax it has never
+seen.
+
+Piped from `curl` there is no tree next to the script, so that form fetches
+`install.sh` from the same tag:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/YoannDev90/undo-rs/main/bootstrap.sh \
+    | sh -s -- --version v0.1.0
+```
+
+It needs the tag: without a source tree and without `--version` there is
+nothing to build, and the script says so.
+
+`tests/bootstrap.sh` is the test of all this: a dry run per manager, with the
+exact command checked as a string, then `--deps-only` in Alpine and Debian
+containers, then a Debian container that installs a tarball over `file://` and
+runs `undo`.
+
 ## From source
 
 ```sh
