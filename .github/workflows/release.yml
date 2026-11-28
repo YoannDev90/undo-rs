@@ -93,8 +93,26 @@ jobs:
           path: dist/undo-*.tar.gz*
           if-no-files-found: error
 
+  # The musl pair has to be built on musl, and against the dynamic target:
+  # rustc drops the cdylib for a static musl target with only a warning, which
+  # would publish a tarball whose shim is missing.
+  musl:
+    needs: check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build, test and stage in Alpine
+        run: bash tests/musl.sh --dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: x86_64-unknown-linux-musl
+          path: dist/undo-*.tar.gz*
+          if-no-files-found: error
+
   publish:
-    needs: [gnu, gnu-aarch64]
+    needs: [gnu, gnu-aarch64, musl]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -116,6 +134,26 @@ jobs:
         run: |
           gh release create "$GITHUB_REF_NAME" dist/* \
             --title "$GITHUB_REF_NAME" --generate-notes --verify-tag
+
+      # Alpine is where the musl branch of install.sh's libc detection has to
+      # pick the right asset, so both pairs are installed back from the
+      # release: one on the runner, one in the container.
+      - name: Install the published release on glibc
+        run: |
+          ./install.sh --version "$GITHUB_REF_NAME" --prefix /tmp/rel
+          /tmp/rel/bin/undo --version
+          /tmp/rel/bin/undo config path
+
+      - name: Install the published release on musl
+        run: |
+          docker run --rm -v "$PWD":/src -w /src -e HOME=/tmp/home \
+            rust:alpine sh -c '
+              set -e
+              apk add --no-cache bash curl coreutils >/dev/null
+              sh ./install.sh --version "$0" --prefix /tmp/rel
+              /tmp/rel/bin/undo --version
+              readelf -d /tmp/rel/lib/undo/libundo.so | grep -q libc.musl-
+            ' "$GITHUB_REF_NAME"
 
       # The one step that proves the release is installable: download it back
       # from the release, check the checksum, unpack, install, run.

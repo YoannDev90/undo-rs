@@ -1169,8 +1169,13 @@ pub unsafe extern "C" fn writev(fd: c_int, iov: *const libc::iovec, n: c_int) ->
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn pwrite64(fd: c_int, buf: *const c_void, n: size_t, off: off_t) -> ssize_t {
-    let real = real!(b"pwrite64\0", PwriteFn);
+pub unsafe extern "C" fn pwrite(fd: c_int, buf: *const c_void, n: size_t, off: off_t) -> ssize_t {
+    // `pwrite`, not the `pwrite64` alias: musl exports only the base name, and
+    // resolving a symbol that is not there makes the hook fail with ENOSYS,
+    // which is how every backup made by a copy came out as `lost` on musl. On
+    // amd64 and arm64 the two are the same call, so the base name is the
+    // right resolution for both.
+    let real = real!(b"pwrite\0", PwriteFn);
     if !armed() {
         return real(fd, buf, n, off);
     }
@@ -1185,8 +1190,8 @@ pub unsafe extern "C" fn pwrite64(fd: c_int, buf: *const c_void, n: size_t, off:
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn pwrite(fd: c_int, buf: *const c_void, n: size_t, off: off_t) -> ssize_t {
-    pwrite64(fd, buf, n, off)
+pub unsafe extern "C" fn pwrite64(fd: c_int, buf: *const c_void, n: size_t, off: off_t) -> ssize_t {
+    pwrite(fd, buf, n, off)
 }
 
 #[unsafe(no_mangle)]
@@ -1616,8 +1621,9 @@ pub unsafe extern "C" fn fopen(path: *const c_char, mode: *const c_char) -> *mut
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn fopen64(path: *const c_char, mode: *const c_char) -> *mut libc::FILE {
-    let real = real_opt!(b"fopen64\0", FopenFn);
-    fopen_common(real, path, mode)
+    // Same reason as `pwrite64`: the base name is the one musl exports, and a
+    // null `real` here would be a call through a null pointer.
+    fopen(path, mode)
 }
 
 type FreopenFn =

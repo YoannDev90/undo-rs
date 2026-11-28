@@ -193,7 +193,17 @@ if [ -z "$destdir" ]; then
     "$bindir/undo" config init --quiet 2>/dev/null || true
 fi
 
-printf 'installed undo %s\n' "$("$bin" --version 2>/dev/null | sed 's/^undo //')"
+# A dynamic musl build needs libgcc_s for the unwinder, and a bare Alpine
+# does not ship it. Say so here rather than let `error while loading shared
+# libraries` be the first thing the user sees.
+got=$("$bin" --version 2>/dev/null) || got=
+if [ -z "$got" ]; then
+    printf 'installed undo, but it does not start here:\n\n' >&2
+    "$bin" --version 2>&1 | sed 's/^/  /' >&2 || true
+    printf '\nnote: on musl that is usually libgcc_s; `apk add libgcc` provides it\n' >&2
+else
+    printf 'installed undo %s\n' "${got#undo }"
+fi
 printf '  binary       %s\n' "$bindir/undo"
 printf '  shim         %s\n' "$libdir/libundo.so"
 printf '  hooks        %s/undo.{bash,zsh,fish}\n' "$sharedir"

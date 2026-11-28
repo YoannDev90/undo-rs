@@ -50,6 +50,17 @@ Everything in `crates/undo-shim` runs inside someone else's libc call:
 - paths are `[u8; PMAX]`/`&[u8]`, never `String`; filenames need not be UTF-8;
 - the journal format and session layout must stay byte-compatible with the
   Go implementation; `tests/differential.sh` is the guard.
+- never resolve a symbol musl does not export. musl has `pwrite`, `fopen`,
+  `stat` and `ftruncate`, not the `*64` aliases glibc adds for LFS; resolving
+  `pwrite64` there gave ENOSYS, so every backup made by copying was
+  journalled as `lost` while the build and the `cargo check` stayed green.
+  Resolve the name both libcs export and let the alias delegate to it.
+
+musl is built and run, not only type-checked: `tests/musl.sh` builds in an
+Alpine container with `-C target-feature=-crt-static` (without it rustc drops
+the `cdylib` with only a warning), asserts `libundo.so` is a musl dynamic
+object, then runs `tests/e2e.sh`, `tests/release.sh` and the staged tarball
+on a bare Alpine. CI and the release both call that script.
 
 ## Conventions
 

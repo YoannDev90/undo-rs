@@ -3,7 +3,7 @@ PREFIX ?= $(HOME)/.local
 DESTDIR ?=
 CARGO ?= cargo
 
-.PHONY: all build test e2e differential completions dist release-test install uninstall clean
+.PHONY: all build test e2e differential completions dist release-test musl install uninstall clean
 
 all: build
 
@@ -35,6 +35,12 @@ e2e: build
 dist: build
 	sh packaging/dist.sh $(TARGET) \
 		--bin target/release/undo --lib target/release/libundo.so
+
+# musl, for real: builds in Alpine, checks the shim is a musl object, and runs
+# the suite there. Needs docker. `make musl MUSL_ARGS=--dist` also stages the
+# musl tarball.
+musl:
+	bash tests/musl.sh $(MUSL_ARGS)
 
 # The whole release path offline: stage, download over file://, install.
 release-test: build

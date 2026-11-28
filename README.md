@@ -99,11 +99,14 @@ The shim is the hard part, and Rust changes what is cheap to do there:
   comparison you can forget.
 - **The shim is portable C ABI and nothing else.** It type-checks against
   musl and against arm64 (`cargo check --target ...`, both in CI), which is
-  what a shim injected into other people's processes has to do. Producing
-  the `.so` for Alpine still means building on musl, with
-  `-C target-feature=-crt-static`: Rust will not emit a cdylib against a
-  static musl, and a musl toolchain is not something this repo can assume
-  on a glibc host.
+  what a shim injected into other people's processes has to do. musl is not
+  only checked: CI builds it in an Alpine container and runs the whole
+  end-to-end suite there, where every program the shim preloads is musl too.
+  That needs `-C target-feature=-crt-static`, because rustc *drops* a
+  `cdylib` for a statically linked musl target with nothing but a warning --
+  no `.so`, no error, and an install that looks fine. Running it also found
+  a real bug: musl exports `pwrite`, not the `pwrite64` alias glibc has, so
+  every backup the shim made by copying came out as `lost`.
 - **Bytes are bytes.** Paths are `Vec<u8>` end to end, so a filename that is
   not UTF-8 is not a special case; there is a test for it.
 
@@ -340,6 +343,27 @@ not a backup.
 
 Same platform support as the original: Linux, glibc or musl, amd64 and arm64.
 macOS is out because SIP strips injection into system binaries.
+
+On musl the shim has to be built against the dynamic target, since a
+`cdylib` cannot be static-linked into someone else's process:
+
+```sh
+# on Alpine (or in a container), which is what CI and the release do
+RUSTFLAGS="-C target-feature=-crt-static" cargo build --release --locked
+```
+
+`make musl` does that in an Alpine container, checks the shim came out as a
+musl object, runs the whole end-to-end suite there, and -- with
+`MUSL_ARGS=--dist` -- stages the musl tarball. On a bare Alpine the tarball
+needs `apk add libgcc`: a dynamic musl build links the unwinder against
+`libgcc_s.so.1`, which `busybox` does not bring along. `install.sh` says so
+if the binary it just installed cannot start.
+
+Cross-building the musl pair from a glibc host needs a musl toolchain and
+`-C linker=musl-gcc`; the default `cc` there quietly produces a glibc-linked
+`.so`, which loads into nothing on Alpine. `install.sh --version` picks the
+pair that matches the libc that is running, so a release install on Alpine
+gets the musl tarball.
 
 ### What it costs
 

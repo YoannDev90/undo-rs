@@ -63,6 +63,8 @@ lib=${lib:-$here/target/$target/release/libundo.so}
 [ -x "$bin" ] || die "$bin is not an executable"
 [ -r "$lib" ] || die "$lib is unreadable"
 
+mkdir -p "$out"
+out=$(cd "$out" && pwd)
 name=undo-$ver-$target
 stage=$out/$name
 rm -rf "$stage" "$out/$name.tar.gz" "$out/$name.tar.gz.sha256"
@@ -84,4 +86,4 @@ tar czf "$out/$name.tar.gz" -C "$out" "$name"
 (cd "$out" && sha256sum "$name.tar.gz" >"$name.tar.gz.sha256")
 rm -rf "$stage"
 
-printf '%s\n' "$here/$out/$name.tar.gz" "$here/$out/$name.tar.gz.sha256"
+printf '%s\n' "$out/$name.tar.gz" "$out/$name.tar.gz.sha256"

@@ -714,6 +714,10 @@ libc = ctypes.CDLL(None, use_errno=True)
 cwd, sess = sys.argv[1], sys.argv[2]
 os.chdir(cwd)
 fa = os.open("a.txt", os.O_WRONLY | os.O_APPEND)
+# pwrite on an O_APPEND descriptor is EOPNOTSUPP in musl, where it works in
+# glibc, so the pwrite probe gets its own descriptor -- opened before the
+# session, like the rest, which is the case this block is about.
+fp = os.open("a.txt", os.O_WRONLY)
 fb = os.open("b.txt", os.O_WRONLY | os.O_APPEND)
 src = os.open("src.bin", os.O_RDONLY)
 fc = os.open("c.txt", os.O_WRONLY)
@@ -722,7 +726,8 @@ libc.setenv(b"UNDO_SESSION", sess.encode(), 1)
 for i in range(3):
     os.write(fa, b"line%d\n" % i)
 os.writev(fa, [b"vec1\n", b"vec2\n"])
-os.pwrite(fa, b"P\n", 0)
+os.pwrite(fp, b"P\n", 0)
+os.close(fp)
 os.close(fa)
 os.write(fb, b"bee\n")
 os.close(fb)
@@ -764,7 +769,7 @@ undo "$c"
     ! -s "$c/c.txt" && ! -s "$c/d.txt" ]] &&
     ok "undo drops what the writes added" || no "undo drops what the writes added"
 redo "$c"
-[[ $(tr '\n' ' ' <"$c/a.txt") == "a line0 line1 line2 vec1 vec2 P " &&
+[[ $(tr '\n' ' ' <"$c/a.txt") == "P line0 line1 line2 vec1 vec2 " &&
     $(tr '\n' ' ' <"$c/b.txt") == "b bee " &&
     $(cat "$c/c.txt") == srcd && $(cat "$c/d.txt") == sr ]] &&
     ok "redo puts the writes back" || no "redo puts the writes back"

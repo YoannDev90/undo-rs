@@ -74,25 +74,53 @@ jobs:
             exit 1
           fi
 
-  # musl and arm64 are claimed in the README and were never compiled anywhere.
-  # A check is not a run -- producing a cdylib for musl needs a musl toolchain,
-  # so that stays a build-time job on the target -- but it is the difference
-  # between a claim and a guess: it already caught two ioctl request types and
-  # a deprecated libc alias that only differ off glibc.
-  targets:
+  # arm64 is claimed in the README and is compiled here for that reason. A
+  # run needs qemu, so unlike musl it stays a check -- but it is the
+  # difference between a claim and a guess: it already caught two ioctl
+  # request types and a deprecated libc alias that only differ off glibc.
+  arm64:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: x86_64-unknown-linux-musl, aarch64-unknown-linux-gnu
+          targets: aarch64-unknown-linux-gnu
       - uses: Swatinem/rust-cache@v2
 
-      - name: musl
-        run: cargo check --locked --all-targets --target x86_64-unknown-linux-musl
+      - name: Build and diff against the host
+        run: |
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc \
+            cargo check --locked --all-targets --target aarch64-unknown-linux-gnu
 
-      - name: arm64
-        run: cargo check --locked --all-targets --target aarch64-unknown-linux-gnu
+      - name: Cross toolchain
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            gcc-aarch64-linux-gnu qemu-user-static
+
+      # Built is not run, and the shim is the part that goes wrong quietly.
+      - name: Link it and run --version under qemu
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+        run: |
+          cargo build --release --locked --target aarch64-unknown-linux-gnu
+          qemu-aarch64-static -L /usr/aarch64-linux-gnu \
+            ./target/aarch64-unknown-linux-gnu/release/undo --version
+
+  # musl used to be a `cargo check` and nothing more, and that hid two
+  # things. rustc *drops* the `cdylib` for a statically linked musl target
+  # with only a warning, so the build has to ask for the dynamic target and
+  # then assert the .so is really there; and the shim resolved `pwrite64`,
+  # which musl does not export, so every backup by copy was journalled as
+  # `lost`. Both only show up when the suite runs on musl: tests/musl.sh runs
+  # the whole end-to-end suite in Alpine, where the programs the shim
+  # preloads are musl too, and then installs a release tarball built on musl.
+  musl:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: End-to-end and release path, in Alpine
+        run: bash tests/musl.sh
 
   # The bash completion is covered by the end-to-end suite; zsh and fish are
   # not installed on the runner, so they get their own job rather than being
