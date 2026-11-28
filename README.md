@@ -279,6 +279,15 @@ way, which is ~190 µs on an overlay and a few µs on ext4 — per *change*,
 not per byte: 4 KiB and 512 KiB cost the same order of magnitude, because
 the file is copied once in 64 KiB reads.
 
+A real build says the same thing from the outside. `make -j4` over 200
+one-line C files, twice each way: 996 ms plain, 1057 and 1077 ms armed, so
++6 to +8% for 600 recorded changes. The compiler costs ~5 ms per file and
+the shim adds ~0.35 ms, which is a rounding error next to `cc` — and on a
+filesystem with reflinks it is closer to nothing, since the backup is a
+clone rather than a copy. What that leaves unmeasured is the build where a
+single file is large (a 2 MiB object rebuilt per edit copies 2 MiB per
+edit), which is where compression or a wider use of reflinks would pay.
+
 Two ways to cut that were considered and dropped. Caching the working
 directory to save the `getcwd` on relative paths is a per-thread cache of
 process-wide state: one thread in `chdir`, or a `chdir` performed by a raw
@@ -504,9 +513,11 @@ left is the backup, which is what it is. That closes the two ideas that
 looked obvious in the abstract — `statx(AT_STATX_DONT_SYNC)` instead of
 `lstat`, and per-directory ignore verdicts — as unmeasured micro-wins on a
 path that does not show up, and it is why the cwd cache was rejected rather
-than written. What would still be worth doing is the workload nobody has
-measured: `make -j` or a `cargo build` under the shim, where the number of
-files dwarfs the size of any one change.
+than written. The build workload is measured too, and it costs single-digit
+percentages (+6 to +8% on `make -j4` over 200 files). What is left is the
+large-file case: a rebuild copies each object file whole, so on a filesystem
+without reflinks a 2 MiB `.o` pays 2 MiB per rebuild, and that is where
+compression of the store would earn its place.
 
 ## License
 

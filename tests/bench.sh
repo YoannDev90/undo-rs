@@ -3,6 +3,7 @@
 #
 #   tests/bench.sh [iterations]        (default 500)
 #   BENCH_DIR=/dev/shm tests/bench.sh  (run the loops on another filesystem)
+#   BUILD_FILES=200 tests/bench.sh     (size of the build workload, default 60)
 #
 # Three loops, each run plainly and then with the shim armed exactly as the
 # shell hook arms it:
@@ -10,6 +11,7 @@
 #   create     write a file that did not exist      one journal line
 #   overwrite  truncate a file that did exist       content backup + line
 #   unlink     remove a file that did exist         hardlink backup + line
+#   build      make -j over N one-line C files      every child, end to end
 #
 # The costs differ by an order of magnitude, which is the point: what costs
 # is the backup, not the interception. Times are end to end, because that is
@@ -141,3 +143,49 @@ for mode, plain, armed, changes in rows:
     )
 print("\n  u = microseconds per iteration; changes = journal lines written")
 PY
+
+# ---------------------------------------------------------------- a real build
+# The loops above measure one call. This one measures what a build feels like:
+# make forks a compiler per file, every child inherits LD_PRELOAD, and the
+# object files land in the tree. The compiler's temporaries are journalled
+# too, which is the realistic figure; the journal count says how much of the
+# cost is ours and how much is cc.
+if command -v make >/dev/null 2>&1; then
+    files=${BUILD_FILES:-60}
+    for side in plain armed; do
+        d=$run/build-$side
+        mkdir -p "$d" || exit 1
+        i=0
+        while [ "$i" -lt "$files" ]; do
+            printf 'int f%s(void) { return %s; }\n' "$i" "$i" >"$d/f$i.c"
+            i=$((i + 1))
+        done
+        # make's built-in `%.o: %.c` rule does the compiling; naming the
+        # objects is all the Makefile needs to do.
+        printf 'OBJS = $(patsubst %%.c,%%.o,$(wildcard *.c))\nall: $(OBJS)\n' >"$d/Makefile"
+    done
+    t0=$(date +%s%N)
+    (cd "$run/build-plain" && make -s -j4 >/dev/null 2>&1) || { echo "plain build failed" >&2; exit 1; }
+    t1=$(date +%s%N)
+    sess=$run/session-build
+    mkdir -p "$sess/data"
+    t2=$(date +%s%N)
+    (cd "$run/build-armed" &&
+        UNDO_SESSION=$sess LD_PRELOAD=$lib make -s -j4 >/dev/null 2>&1) ||
+        { echo "armed build failed" >&2; exit 1; }
+    t3=$(date +%s%N)
+    objects=$(find "$run/build-plain" -name '*.o' | wc -l)
+    lines=$(grep -c . "$sess/journal" 2>/dev/null || echo 0)
+    python3 - "$((t1 - t0))" "$((t3 - t2))" "$objects" "$lines" <<'CALC'
+import sys
+plain, armed, objects, lines = (int(v) for v in sys.argv[1:5])
+print(f"\n  make -j4 of {objects} one-line C files")
+print(f"    plain   {plain / 1e6:8.1f} ms")
+print(f"    armed   {armed / 1e6:8.1f} ms   ({armed / plain:.2f}x)")
+if objects:
+    print(
+        f"    {lines} changes recorded,"
+        f" {(armed - plain) / 1e6 / objects:+.2f} ms per object file"
+    )
+CALC
+fi
