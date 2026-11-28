@@ -501,13 +501,31 @@ fn copy_sparse(in_fd: c_int, out_fd: c_int) -> Option<bool> {
 /// xfs that makes the backup cost no data blocks, so an in-place overwrite
 /// becomes as cheap to undo as a delete. Everywhere else it falls back to a
 /// copy that keeps the source's holes.
-fn copy_file(src: &[u8; PMAX], dst: &[u8; PMAX]) -> bool {
-    let Some(real_open) = crate::real_sym!(
+/// Copies `src` into a fresh `dst`: a reflink when the filesystem has one,
+/// then the content-addressed store, which dedupes and needs no copy at all
+/// when the bytes are already there, then a plain extent copy. `Some(charge)`
+/// says whether the bytes should count against the session budget.
+fn copy_file(src: &[u8; PMAX], dst: &[u8; PMAX], st: &libc::stat) -> Option<bool> {
+    if clone_file(src, dst, st) {
+        return Some(true);
+    }
+    // Sparse files keep their own path: the blob is a plain write of the
+    // logical bytes, so a hole would come back allocated. Dedup is for the
+    // dense files that make up most of a store.
+    let dense = (st.st_blocks as u64).saturating_mul(512) >= st.st_size.unsigned_abs();
+    if dense {
+        if let Some(new) = crate::blob::store(src, dst, st) {
+            return Some(new);
+        }
+    }
+    copy_fresh(src, dst, st).then_some(true)
+}
+
+fn open_pair(src: &[u8; PMAX], dst: &[u8; PMAX]) -> Option<(c_int, c_int)> {
+    let real_open = crate::real_sym!(
         b"open\0",
         unsafe extern "C" fn(*const c_char, c_int, ...) -> c_int
-    ) else {
-        return false;
-    };
+    )?;
     let in_fd = unsafe {
         real_open(
             src.as_ptr() as *const c_char,
@@ -516,16 +534,7 @@ fn copy_file(src: &[u8; PMAX], dst: &[u8; PMAX]) -> bool {
         )
     };
     if in_fd < 0 {
-        return false;
-    }
-    let mut st: libc::stat = unsafe { core::mem::zeroed() };
-    if unsafe { libc::fstat(in_fd, &mut st) } != 0
-        || (st.st_mode as u32 & libc::S_IFMT) != libc::S_IFREG
-        || st.st_size as u64 > max_bytes()
-    {
-        unsafe { libc::close(in_fd) };
-        set_errno(libc::EFBIG);
-        return false;
+        return None;
     }
     let out_fd = unsafe {
         real_open(
@@ -536,30 +545,59 @@ fn copy_file(src: &[u8; PMAX], dst: &[u8; PMAX]) -> bool {
     };
     if out_fd < 0 {
         unsafe { libc::close(in_fd) };
+        return None;
+    }
+    Some((in_fd, out_fd))
+}
+
+/// The copy has its own inode, so mode, times and attributes come along.
+fn set_copy_meta(fd: c_int, src: &[u8; PMAX], dst: &[u8; PMAX], st: &libc::stat) {
+    let times = [
+        libc::timespec {
+            tv_sec: st.st_atime,
+            tv_nsec: st.st_atime_nsec,
+        },
+        libc::timespec {
+            tv_sec: st.st_mtime,
+            tv_nsec: st.st_mtime_nsec,
+        },
+    ];
+    unsafe {
+        libc::fchmod(fd, st.st_mode & 0o7777);
+        libc::futimens(fd, times.as_ptr());
+    }
+    copy_xattrs(&src[..], &dst[..]);
+}
+
+fn clone_file(src: &[u8; PMAX], dst: &[u8; PMAX], st: &libc::stat) -> bool {
+    let Some((in_fd, out_fd)) = open_pair(src, dst) else {
+        return false;
+    };
+    if unsafe { libc::ioctl(out_fd, FICLONE, in_fd) } != 0 {
+        unsafe {
+            libc::close(in_fd);
+            libc::close(out_fd);
+            libc::unlink(dst.as_ptr() as *const c_char);
+        }
         return false;
     }
-
-    let mut ok = unsafe { libc::ioctl(out_fd, FICLONE, in_fd) } == 0;
-    if !ok {
-        ok = copy_sparse(in_fd, out_fd).unwrap_or_else(|| copy_plain(in_fd, out_fd));
-    }
-
-    // the copy has its own inode, so attributes have to come along
-    copy_xattrs(src, dst);
-
+    set_copy_meta(out_fd, src, dst, st);
     unsafe {
-        libc::fchmod(out_fd, st.st_mode & 0o7777);
-        let times = [
-            libc::timespec {
-                tv_sec: st.st_atime,
-                tv_nsec: st.st_atime_nsec,
-            },
-            libc::timespec {
-                tv_sec: st.st_mtime,
-                tv_nsec: st.st_mtime_nsec,
-            },
-        ];
-        libc::futimens(out_fd, times.as_ptr());
+        libc::close(in_fd);
+        libc::close(out_fd);
+    }
+    true
+}
+
+fn copy_fresh(src: &[u8; PMAX], dst: &[u8; PMAX], st: &libc::stat) -> bool {
+    let Some((in_fd, out_fd)) = open_pair(src, dst) else {
+        return false;
+    };
+    let ok = copy_sparse(in_fd, out_fd).unwrap_or_else(|| copy_plain(in_fd, out_fd));
+    if ok {
+        set_copy_meta(out_fd, src, dst, st);
+    }
+    unsafe {
         libc::close(in_fd);
         libc::close(out_fd);
         if !ok {
@@ -616,8 +654,10 @@ pub fn save_file(abs: &[u8; PMAX], need_copy: bool, bak: &mut [u8; PMAX]) -> boo
                 continue;
             }
         }
-        if copy_file(abs, bak) {
-            budget_add(dir, size);
+        if let Some(charge) = copy_file(abs, bak, &st) {
+            if charge {
+                budget_add(dir, size);
+            }
             return true;
         }
         if errno() != libc::EEXIST {
@@ -893,7 +933,7 @@ pub fn save_xattr(
 
 /// Copies every extended attribute from src to dst, so a backup taken by
 /// copy keeps the labels and user attributes the original had.
-pub fn copy_xattrs(src: &[u8; PMAX], dst: &[u8; PMAX]) {
+pub fn copy_xattrs(src: &[u8], dst: &[u8]) {
     let mut names = [0u8; 4096];
     let n = unsafe {
         libc::llistxattr(

@@ -92,6 +92,105 @@ fn set_times(path: &Path, meta: &fs::Metadata) {
 }
 
 /// Exchanges the contents of a and b, tolerating one side being absent.
+/// Copies the extended attributes of `src` onto `dst`, so an ACL or a label
+/// survives being materialised out of a shared backup.
+fn xattrs(src: &Path, dst: &Path) -> bool {
+    let (Ok(cs), Ok(cd)) = (cpath(src), cpath(dst)) else {
+        return false;
+    };
+    let mut names = vec![0u8; 4096];
+    let n = unsafe {
+        libc::llistxattr(
+            cs.as_ptr(),
+            names.as_mut_ptr() as *mut libc::c_char,
+            names.len(),
+        )
+    };
+    if n <= 0 {
+        return true;
+    }
+    let n = n as usize;
+    let mut value = vec![0u8; 8192];
+    let mut i = 0;
+    while i < n {
+        let Some(end) = names[i..n].iter().position(|&c| c == 0) else {
+            break;
+        };
+        let name = &names[i..i + end + 1];
+        let vn = unsafe {
+            libc::lgetxattr(
+                cs.as_ptr(),
+                name.as_ptr() as *const libc::c_char,
+                value.as_mut_ptr() as *mut c_void,
+                value.len(),
+            )
+        };
+        if vn >= 0 {
+            unsafe {
+                libc::lsetxattr(
+                    cd.as_ptr(),
+                    name.as_ptr() as *const libc::c_char,
+                    value.as_ptr() as *const c_void,
+                    vn as usize,
+                    0,
+                );
+            }
+        }
+        i += end + 1;
+    }
+    true
+}
+
+/// A backup that is a hardlink into the content store, or into another
+/// session, cannot be renamed into place: the live file would then share its
+/// inode with every session holding the same bytes, and the next in-place
+/// write would rewrite their backups too. Replace the link with a private
+/// copy first; the other links keep the content.
+fn unshare(backup: &Path) -> io::Result<()> {
+    let meta = fs::symlink_metadata(backup)?;
+    if meta.nlink() <= 1 || !meta.is_file() {
+        return Ok(());
+    }
+    let tmp = PathBuf::from(format!("{}.undo-copy", backup.display()));
+    let cloned = cpath(backup).and_then(|src| {
+        let dst = cpath(&tmp)?;
+        let inf = unsafe { libc::open(src.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
+        if inf < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let outf = unsafe {
+            libc::open(
+                dst.as_ptr(),
+                libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC,
+                0o600,
+            )
+        };
+        if outf < 0 {
+            unsafe { libc::close(inf) };
+            return Err(io::Error::last_os_error());
+        }
+        const FICLONE: libc::c_ulong = 0x4004_9409;
+        let rc = unsafe { libc::ioctl(outf, FICLONE, inf) };
+        unsafe {
+            libc::close(inf);
+            libc::close(outf);
+        }
+        if rc == 0 {
+            Ok(())
+        } else {
+            let _ = fs::remove_file(&tmp);
+            Err(io::Error::other("reflink unsupported"))
+        }
+    });
+    if cloned.is_err() {
+        fs::copy(backup, &tmp)?;
+    }
+    fs::set_permissions(&tmp, fs::Permissions::from_mode(meta.mode() & 0o7777))?;
+    set_times(&tmp, &meta);
+    xattrs(backup, &tmp);
+    fs::rename(&tmp, backup)
+}
+
 fn swap_any(a: &Path, b: &Path) -> io::Result<()> {
     match (exists(a), exists(b)) {
         (false, false) => Err(io::Error::other(format!(
@@ -329,6 +428,7 @@ fn apply_one(
         // symmetric: swap the on-disk file with the backup
         Op::Mod => {
             act!();
+            unshare(p(1))?;
             swap_any(p(0), p(1))?;
         }
 

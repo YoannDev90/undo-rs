@@ -59,6 +59,10 @@ Everything in `crates/undo-shim` runs inside someone else's libc call:
   are validated against the journal's mtime+size and the `data/` mtime, and
   everything else (`undone`, `pinned`, `done`, `degraded`) is read from disk
   on each listing. Treat a read failure or a malformed line as a miss.
+- `mkdir` with an explicit mode journals a `chmod` right after the `mkdir`
+  line, because redo recreates the directory with `0777 & ~umask`. A caller
+  that passed 0777 writes nothing, which is what keeps that journal entry
+  identical to the original's.
 - A directory's ACLs are journaled as `xattr` entries, not as new `mkdir`/
   `rmdir` fields: after the `mkdir` line and before the `rmdir` line, which
   is what makes reverse replay remove the ACL before the rmdir and redo set
@@ -66,5 +70,17 @@ Everything in `crates/undo-shim` runs inside someone else's libc call:
   ordering; do not "simplify" it into one line.
 - File backups are copied extent by extent so holes survive. `copy_plain` is
   the fallback for filesystems that answer `EINVAL` to `SEEK_DATA`; keep it.
+  Sparse files skip the content store: its copy is a plain write of the
+  logical bytes and would allocate the holes.
+- A dense copy is stored once in `blobs/<xx>/<sha256>` and hardlinked into
+  the session. Reuse an existing blob only when the source is private
+  (`nlink == 1`) and identical in mode, times and xattrs; the backup inode is
+  what undo swaps back in, so a shared inode cannot carry two metadata sets.
+- Never rename a backup with `nlink() > 1` into a live path: `unshare()` in
+  `restore.rs` materialises a private copy first. Without it, an in-place
+  write to the restored file rewrites every other session's backup — there
+  is an e2e test named for exactly that.
+- Blob entries are hardlinks, so garbage is an entry with `nlink() == 1`:
+  `gc` sweeps those after removing sessions and `purge` wipes `blobs/`.
   `fallocate` with a destructive mode is captured as `mod`, because the
   replayer has no range op.

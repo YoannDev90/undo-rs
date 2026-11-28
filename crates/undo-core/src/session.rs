@@ -20,6 +20,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::io;
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::fs::{FileExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -633,6 +634,35 @@ pub fn dir_size(dir: &Path) -> u64 {
     total
 }
 
+/// Drops blob entries that nothing links to any more.
+///
+/// A blob is one link among however many sessions (and, after an undo, live
+/// files) share the content, so a link count of one means the entry itself
+/// is all that is left. Unlinking it frees the content; unlinking an entry
+/// that is still referenced elsewhere would be harmless too, since every
+/// reference is a link of its own.
+pub fn sweep_blobs() -> usize {
+    let dir = data_dir().join("blobs");
+    let Ok(subdirs) = fs::read_dir(&dir) else {
+        return 0;
+    };
+    let mut removed = 0;
+    for sub in subdirs.flatten() {
+        let Ok(files) = fs::read_dir(sub.path()) else {
+            continue;
+        };
+        for f in files.flatten() {
+            let Ok(md) = f.metadata() else {
+                continue;
+            };
+            if md.is_file() && md.nlink() == 1 && fs::remove_file(f.path()).is_ok() {
+                removed += 1;
+            }
+        }
+    }
+    removed
+}
+
 /// Drops empty sessions, then prunes the oldest until at most `keep`
 /// remain within `max_bytes`. Live, pinned and checkpointed sessions are
 /// never touched, and neither is the newest one: it is exactly what a bare
@@ -666,5 +696,6 @@ pub fn gc(keep: usize, max_bytes: u64, protect: &[String]) -> io::Result<usize> 
     if removed > 0 {
         let _ = fs::remove_file(index_path());
     }
+    sweep_blobs();
     Ok(removed)
 }

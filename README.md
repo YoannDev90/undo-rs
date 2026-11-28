@@ -40,13 +40,18 @@ Working, and tested against real filesystem operations:
 | `renameat2(RENAME_EXCHANGE)` | both names | swapped back |
 | `truncate`, `truncate64`, `ftruncate`, `ftruncate64` | copy or reflink, holes kept | restored |
 | `fallocate(PUNCH_HOLE, ZERO_RANGE, COLLAPSE_RANGE, INSERT_RANGE)` | copy or reflink | restored |
-| `mkdir`, `mkdirat`, `symlink`, `symlinkat`, `link`, `linkat` | path, inherited ACLs recorded | removed |
+| `mkdir`, `mkdirat` | path, inherited ACLs and an explicit mode | removed |
+| `symlink`, `symlinkat`, `link`, `linkat` | path recorded | removed |
 | `chmod`, `fchmod`, `fchmodat` | old mode | mode restored |
 | `chown`, `lchown`, `fchown`, `fchownat` | old uid:gid | owner restored |
 | `utimensat`, `utimes`, `utime`, `futimens` | old and new atime/mtime | times restored |
 | `setxattr`, `lsetxattr`, `fsetxattr` | old and new value | value restored |
 | `removexattr`, `lremovexattr`, `fremovexattr` | old value | attribute back |
 | anything too big, or unlinkable | `lost` entry | reported, not silently ignored |
+
+`mkdir` with an explicit mode gets a `chmod` entry after it, since redo
+recreates the directory with `0777 & ~umask`; a plain `mkdir` writes exactly
+what the original writes.
 
 `undo`, `undo redo`, `undo list`, `undo log`, `undo show`, `undo diff`,
 `undo apply`, `undo run`, `undo gc`, `undo purge`, `undo pin`, `undo unpin`,
@@ -63,7 +68,8 @@ half-replayed sessions alone. `undo list` and `undo log` are served from a
 small index at the store root, so a store with hundreds of sessions stays a
 directory scan instead of a journal parse per session. Backups copy a file
 extent by extent, so a sparse file comes back sparse, and a directory
-recreated by undo gets its POSIX ACLs back.
+recreated by undo gets its POSIX ACLs back. Copies are content-addressed, so
+the same bytes are stored once however many sessions saved them.
 
 Not ported (yet): `upgrade`, `uninstall`, the install script, completions,
 packaging, and the website. None of them are interesting for a port; see
@@ -181,13 +187,37 @@ means the Go implementation replays our journals unchanged, and the ordering
 makes reverse replay remove the ACL before the rmdir and redo set it after
 the mkdir.
 
+**Content-addressed backups.** A copy is stored once under
+`blobs/<xx>/<sha256>` and hardlinked into the session's `data/`, so storing
+the same bytes twice costs a link instead of a second copy: two sessions
+that back up the same file share one inode, and only the first pays for it.
+An existing blob is only reused when the file is identical down to mode,
+timestamps and extended attributes, because the backup inode is what gets
+swapped back in and a shared inode cannot carry two different metadata sets;
+when they differ, the content is copied again and the newer variant replaces
+the blob entry while earlier links keep their inode. A file that is already
+a link into the store is always copied, since the command is about to write
+to it in place.
+
+That last point is the whole reason `unshare` exists in the replayer: a
+backup that is one link of a shared inode cannot be renamed into place, or
+the live file would share an inode with every session holding the same
+bytes and the next in-place write would rewrite their backups. Undo
+materialises a private copy first (reflink where the filesystem has one) and
+moves the live file into the backup slot as usual, so the toggle stays
+symmetric. A blob is garbage when its only remaining link is the entry
+itself; `undo gc` drops those, `undo purge` wipes the directory outright,
+and `undo doctor` reports how many are waiting.
+
 **Sparse files.** A backup taken by copy asks `SEEK_DATA`/`SEEK_HOLE` for the
 source's extents, so a mostly-empty file costs only its real blocks and undo
 gives the holes back instead of a fully allocated copy of zeros.
 `fallocate` with `PUNCH_HOLE`, `ZERO_RANGE`, `COLLAPSE_RANGE` or
 `INSERT_RANGE` deletes or moves data without a `write` or `truncate` to hang
 it on, so it is captured as a `mod`: the file is saved first, then swapped
-back. Plain allocation changes no content and is left alone.
+back. Plain allocation changes no content and is left alone. Sparse files
+skip the content store, whose copy is a plain write of the logical bytes and
+would fill their holes back in.
 
 **`undo diff` does not shell out.** A small LCS-based unified diff renderer
 lives in `crates/undo-cli/src/diff.rs`, so `undo diff` works on a machine
@@ -233,7 +263,10 @@ checks the `list`/`log` index: written, left alone when warm, rebuilt when
 missing or corrupt, and bypassed for flags like `undone`. The last block
 covers ACLs on `mkdir`/`rmdir` (restored through undo and redo) and a
 `fallocate` punch hole, checking that the data comes back and the file is
-sparse again.
+sparse again. The content store has its own block: identical files stored
+once and shared, the content hash as the blob name, a restore that
+materialises a private copy, metadata that differs not being deduplicated,
+and `purge` emptying `blobs/`.
 
 Then add the hook for your shell and open a new terminal:
 
@@ -300,11 +333,16 @@ Note that `kernel.unprivileged_bpf_disabled=2` is the default on most
 distros now, so this mode needs `CAP_BPF` and is a root-installed feature,
 not something the one-liner installer can hand you.
 
-**2. A content-addressed store.** Per-file hardlinks do not dedup: `cp -r` of
-a tree stores every file, and a store on another filesystem silently
-degrades to a copy. Hashing content into `blobs/` (with zstd for text) gives
-dedup across commands and files, makes `undo gc` a reference count, and makes
-the cross-device case free. The journal does not change; only `data/` does.
+**2. A content-addressed store.** In: a dense copy lands in
+`blobs/<xx>/<sha256>` and is hardlinked into the session, so identical bytes
+are stored once and shared across commands and files. The journal does not
+change, only `data/`, and `undo gc` sweeps the entries nothing links to any
+more. Because the backup inode is what undo swaps in, a blob is only reused
+for a file that is identical in mode, timestamps and xattrs, and a shared
+backup is materialised into a private copy before it goes back into place;
+sparse files keep the extent copy. What is left is compression (a blob is
+stored verbatim, where zstd would shrink text several times over) and the
+cross-device case, which still copies once before it can dedup.
 
 **3. Crash safety.** A full undo or redo writes `progress` before each
 entry, so an interrupted replay resumes at the next change instead of

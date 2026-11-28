@@ -14,6 +14,7 @@
 // body again in `unsafe {}` would add noise without adding a check
 #![allow(unsafe_op_in_unsafe_fn)]
 
+mod blob;
 mod meta;
 mod store;
 mod sys;
@@ -456,10 +457,23 @@ fn journal_acls(abs: &[u8; PMAX], a: &DirAcls, added: bool) {
 /// ACL inherited from the parent's default ACL. Writing them after the
 /// `mkdir` line makes reverse replay remove the ACL before the rmdir and
 /// redo set it after the mkdir.
-fn journal_dir_created(dirfd: c_int, path: *const c_char) {
+///
+/// The mode needs the same treatment when the caller asked for one: redo
+/// recreates the directory with `0777 & ~umask`. A caller that passed 0777
+/// gets exactly that, so nothing is written and the journal stays identical
+/// to the original's; anything else gets a `chmod` entry with the mode the
+/// directory actually ended up with.
+fn journal_dir_created(dirfd: c_int, path: *const c_char, mode: mode_t) {
     let mut abs = [0u8; PMAX];
     if abs_path(dirfd, path, &mut abs).is_some() && !ignored(cbytes(&abs)) {
         jwrite(b"mkdir", &[cbytes(&abs)]);
+        if mode & 0o777 != 0o777 {
+            if let Some(st) = lstat(&abs) {
+                let mut buf = [0u8; 8];
+                let n = fmt_octal(st.st_mode as u32 & 0o7777, &mut buf);
+                jwrite(b"chmod", &[cbytes(&abs), &buf[..n], &buf[..n]]);
+            }
+        }
         let acls = save_dir_acls(&abs);
         journal_acls(&abs, &acls, true);
     }
@@ -480,7 +494,7 @@ pub unsafe extern "C" fn mkdir(path: *const c_char, mode: mode_t) -> c_int {
     };
     let rc = real(path, mode);
     if rc == 0 {
-        journal_dir_created(AT_FDCWD, path);
+        journal_dir_created(AT_FDCWD, path, mode);
     }
     rc
 }
@@ -500,7 +514,7 @@ pub unsafe extern "C" fn mkdirat(dirfd: c_int, path: *const c_char, mode: mode_t
     };
     let rc = real(dirfd, path, mode);
     if rc == 0 {
-        journal_dir_created(dirfd, path);
+        journal_dir_created(dirfd, path, mode);
     }
     rc
 }

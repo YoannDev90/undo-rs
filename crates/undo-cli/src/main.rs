@@ -7,6 +7,7 @@ use std::env;
 use std::ffi::OsString;
 use std::fs;
 use std::io::{self, BufRead, Write};
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
@@ -954,6 +955,7 @@ fn cmd_purge(yes: bool, force: bool) -> i32 {
             println!("cleared {}", plural_checkpoints(dropped));
         }
     }
+    sess::sweep_blobs();
     0
 }
 
@@ -1099,6 +1101,17 @@ fn cmd_doctor() -> i32 {
         }
     }
 
+    let (blobs, bytes, orphaned) = blob_stats();
+    if blobs > 0 {
+        println!(
+            "  ok    content store: {} blob{}, {}, {} unreferenced",
+            blobs,
+            if blobs == 1 { "" } else { "s" },
+            human(bytes),
+            orphaned
+        );
+    }
+
     let shim = find_shim();
     match &shim {
         Some(p) => println!("  ok    shim {}", p.display()),
@@ -1134,6 +1147,34 @@ fn cmd_doctor() -> i32 {
         println!("\n{bad} problem(s)");
         1
     }
+}
+
+/// Blobs, their total size, and how many `undo gc` would drop right now.
+fn blob_stats() -> (usize, u64, usize) {
+    let mut n = 0;
+    let mut bytes = 0;
+    let mut orphaned = 0;
+    let Ok(subdirs) = fs::read_dir(sess::data_dir().join("blobs")) else {
+        return (0, 0, 0);
+    };
+    for sub in subdirs.flatten() {
+        let Ok(files) = fs::read_dir(sub.path()) else {
+            continue;
+        };
+        for f in files.flatten() {
+            let Ok(md) = f.metadata() else {
+                continue;
+            };
+            if md.is_file() {
+                n += 1;
+                bytes += md.len();
+                if md.nlink() == 1 {
+                    orphaned += 1;
+                }
+            }
+        }
+    }
+    (n, bytes, orphaned)
 }
 
 /// Deletes and restores a real file, end to end, so the answer is not a guess.

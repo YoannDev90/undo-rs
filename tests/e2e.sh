@@ -524,6 +524,49 @@ undo "$c"
 [[ $(sha256sum "$c/g" | cut -d' ' -f1) == "$want" && $(stat -c %b "$c/g") -lt 64 ]] && ok "append undo keeps the file sparse" || no "append undo keeps the file sparse"
 export UNDO_DATA_DIR=$old_store
 
+echo "== content store =="
+old_store=$UNDO_DATA_DIR
+export UNDO_DATA_DIR=$work/blob-store
+c=$(fresh)
+printf 'shared payload\n' >"$c/a"
+cp -p "$c/a" "$c/b"
+python3 -c 'import os,sys;t=1700000000
+for p in sys.argv[1:]: os.utime(p,(t,t))' "$c/a" "$c/b"
+run "$c" 'printf x >> a'
+python3 -c 'import os,sys;os.utime(sys.argv[1],(1700000000,1700000000))' "$c/b"
+run "$c" 'printf y >> b'
+blob=$(find "$UNDO_DATA_DIR/blobs" -type f)
+[[ $(printf '%s\n' "$blob" | wc -l) -eq 1 ]] && ok "identical content is stored once" || no "identical content is stored once"
+[[ $(basename "$blob") == "$(printf 'shared payload\n' | sha256sum | cut -d' ' -f1)" ]] && ok "a blob is named by its content" || no "a blob is named by its content"
+[[ $(stat -c %i "$UNDO_DATA_DIR"/sessions/*/data/* | sort -u | wc -l) -eq 1 ]] && ok "both sessions link the same inode" || no "both sessions link the same inode"
+charged=$(python3 -c 'import glob,os,struct
+print(sum(struct.unpack("<Q", open(p,"rb").read(8))[0] for p in glob.glob(os.environ["UNDO_DATA_DIR"] + "/sessions/*/budget")))')
+[[ $charged -eq 15 ]] && ok "shared content is charged once" || no "shared content is charged once ($charged)"
+undo "$c"
+undo "$c"
+[[ $(cat "$c/a") == "shared payload" && $(cat "$c/b") == "shared payload" ]] && ok "both undos restore the shared content" || no "both undos restore the shared content"
+
+c=$(fresh)
+printf 'one\n' >"$c/f"
+run "$c" 'printf two > f'
+undo "$c"
+[[ $(stat -c %h "$c/f") == 1 ]] && ok "undo materialises a private copy" || no "undo materialises a private copy"
+run "$c" 'printf three >> f'
+undo "$c"
+[[ $(cat "$c/f") == "one" ]] && ok "a later write cannot rewrite an earlier backup" || no "a later write cannot rewrite an earlier backup"
+
+c=$(fresh)
+printf 'same\n' >"$c/a"
+printf 'same\n' >"$c/b"
+python3 -c 'import os,sys;os.utime(sys.argv[1],(1700000000,1700000000));os.utime(sys.argv[2],(1700000001,1700000001))' "$c/a" "$c/b"
+run "$c" 'printf x >> a'
+run "$c" 'printf y >> b'
+[[ $(stat -c %i "$UNDO_DATA_DIR"/sessions/*/data/* | sort -u | wc -l) -gt 1 ]] && ok "differing timestamps are not deduplicated" || no "differing timestamps are not deduplicated"
+
+"$bin" purge -y --force >/dev/null 2>&1
+[[ $(find "$UNDO_DATA_DIR/blobs" -type f 2>/dev/null | wc -l) -eq 0 ]] && ok "purge sweeps the content store" || no "purge sweeps the content store"
+export UNDO_DATA_DIR=$old_store
+
 echo
 if [[ $fails -eq 0 ]]; then
     echo "all tests passed"
