@@ -68,12 +68,26 @@ lib=${lib:-$here/target/$target/release/libundo.so}
 # shows up under `--target`. Both are legitimate, so when nothing was named
 # and the triple path is not there, the host layout is what was meant -- that
 # is the case `make dist` and the release workflow are in.
-if [ "$explicit" = 0 ] && [ ! -x "$bin" ] && command -v rustc >/dev/null 2>&1; then
-    host=$(rustc -vV | sed -n 's/^host: //p')
-    if [ "$target" = "$host" ] && [ -x "$here/target/release/undo" ]; then
-        bin=$here/target/release/undo
-        lib=$here/target/release/libundo.so
+#
+# The triple is guessed the way install.sh guesses it, from uname and ldd, and
+# not from `rustc -vV`: rustup can be installed with no default toolchain, and
+# then rustc is an error rather than an answer.
+host_triple() {
+    case $(uname -m) in
+    x86_64 | aarch64) m=$(uname -m) ;;
+    *) return 1 ;;
+    esac
+    if ldd --version 2>&1 | grep -qi musl; then
+        printf '%s-unknown-linux-musl\n' "$m"
+    else
+        printf '%s-unknown-linux-gnu\n' "$m"
     fi
+}
+
+if [ "$explicit" = 0 ] && [ ! -x "$bin" ] && host=$(host_triple) &&
+    [ "$target" = "$host" ] && [ -x "$here/target/release/undo" ]; then
+    bin=$here/target/release/undo
+    lib=$here/target/release/libundo.so
 fi
 
 [ -x "$bin" ] || die "$bin is not an executable"

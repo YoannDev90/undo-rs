@@ -62,11 +62,15 @@ tgz=$base/v$ver/undo-$ver-$target.tar.gz
 
 # `sh packaging/dist.sh <host>` with nothing else is what the release workflow
 # runs, and a plain `cargo build --release` puts its output in target/release/,
-# not target/<triple>/release/. The first release failed on exactly that.
-if out=$(sh packaging/dist.sh "$target" --out "$work/plain" 2>&1); then
-    ok 'dist.sh finds target/release when the target is this machine'
-else
-    no "dist.sh without --bin/--lib failed: $out"
+# not target/<triple>/release/. The first release failed on exactly that. Only
+# meaningful when the build really is there: tests/musl.sh builds into
+# CARGO_TARGET_DIR, and points --bin/--lib at it.
+if [ -x "$here/target/release/undo" ]; then
+    if out=$(sh packaging/dist.sh "$target" --out "$work/plain" 2>&1); then
+        ok 'dist.sh finds target/release when the target is this machine'
+    else
+        no "dist.sh without --bin/--lib failed: $out"
+    fi
 fi
 if out=$(sh packaging/dist.sh "$target" --out "$work/missing" \
     --bin "$work/nope" --lib "$work/nope.so" 2>&1); then
