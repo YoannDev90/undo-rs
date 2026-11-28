@@ -54,11 +54,11 @@ recreates the directory with `0777 & ~umask`; a plain `mkdir` writes exactly
 what the original writes.
 
 `undo`, `undo redo`, `undo list`, `undo log`, `undo show`, `undo diff`,
-`undo apply`, `undo run`, `undo shell`, `undo gc`, `undo purge`, `undo pin`, `undo unpin`,
-`undo uninstall`,
-`undo undo <N>`, `undo checkpoint`, `undo checkpoints`, `undo restore`,
-`undo uncheckpoint`, `undo doctor`, `undo mcp` and `undo -i` are
-implemented, with `-n/--dry-run`, `-y/--yes`, `--force` and `--json`.
+`undo apply`, `undo run`, `undo shell`, `undo gc`, `undo purge`, `undo pin`,
+`undo unpin`, `undo uninstall`, `undo undo <N>`, `undo checkpoint`,
+`undo checkpoints`, `undo restore`, `undo uncheckpoint`, `undo doctor`,
+`undo mcp` and `undo -i` are implemented, with `-n/--dry-run`, `-y/--yes`,
+`--force` and `--json`.
 `undo run --json` prints one JSON line describing the capture, `--json` also
 works for `list`, `log`, `show`, `diff`, `checkpoints`, `gc` and `doctor`
 so a script never has to parse a table, and `undo mcp` serves the same
@@ -461,11 +461,13 @@ version: a punch in a 4 GiB file saves the whole file (reflinked where
 possible), where a hole map would save only the punched range and needs an
 op the original never wrote.
 
-**5. Named checkpoints.** In: `undo checkpoint <name> [id]` writes the
-session id into `checkpoints/<name>`, `undo restore <name>` undoes that
-session and every newer command still applied, and `undo gc` keeps
-checkpointed sessions. What is left is a policy for checkpoints themselves:
-an expiry, or a `undo checkpoint --list --json` for scripts.
+**5. Named checkpoints.** In: `undo checkpoint <name> [id] [--ttl 7d]` writes
+the session id into `checkpoints/<name>` and, with a ttl, an expiry line;
+`undo restore <name>` undoes that session and every newer command still
+applied; `undo gc` keeps checkpointed sessions and drops the ones whose ttl
+ran out, which needs no daemon because `gc` already prunes. `undo
+checkpoints --json` gives scripts the expiry as a unix timestamp. Nothing is
+left here that this design wants.
 
 **6. An index for `list` and `log`.** In, as a cache rather than a source of
 truth: `index` at the store root records `(id, cmd, changes, bytes)` per
