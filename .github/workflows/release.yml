@@ -69,8 +69,13 @@ jobs:
       - name: Cross toolchain and qemu
         run: |
           sudo apt-get update -qq
+          # `qemu-user-static` is a virtual package on this image and stopped
+          # resolving; qemu-user-binfmt depends on qemu-user, which carries
+          # /usr/bin/qemu-aarch64. The aarch64 glibc development files are not
+          # pulled in by the gcc cross package, and without them the link stops
+          # at a missing crti.o. Same recipe as the arm64 job in ci.yml.
           sudo apt-get install -y --no-install-recommends \
-            gcc-aarch64-linux-gnu qemu-user-static
+            gcc-aarch64-linux-gnu libc6-dev-arm64-cross qemu-user-binfmt
 
       - name: Build
         env:
@@ -81,7 +86,8 @@ jobs:
       # hand-written stat layout, both of which only a run can check.
       - name: Smoke test under qemu
         run: |
-          qemu-aarch64-static -L /usr/aarch64-linux-gnu \
+          qemu=$(command -v qemu-aarch64 || command -v qemu-aarch64-static)
+          "$qemu" -L /usr/aarch64-linux-gnu \
             ./target/aarch64-unknown-linux-gnu/release/undo --version
 
       - name: Stage

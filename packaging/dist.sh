@@ -18,15 +18,18 @@ out=dist
 bin=
 lib=
 target=
+explicit=0
 
 while [ $# -gt 0 ]; do
     case $1 in
     --bin)
         bin=${2:?--bin needs a path}
+        explicit=1
         shift 2
         ;;
     --lib)
         lib=${2:?--lib needs a path}
+        explicit=1
         shift 2
         ;;
     --out)
@@ -60,6 +63,19 @@ ver=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
 
 bin=${bin:-$here/target/$target/release/undo}
 lib=${lib:-$here/target/$target/release/libundo.so}
+
+# A plain `cargo build --release` writes target/release/; the triple only
+# shows up under `--target`. Both are legitimate, so when nothing was named
+# and the triple path is not there, the host layout is what was meant -- that
+# is the case `make dist` and the release workflow are in.
+if [ "$explicit" = 0 ] && [ ! -x "$bin" ] && command -v rustc >/dev/null 2>&1; then
+    host=$(rustc -vV | sed -n 's/^host: //p')
+    if [ "$target" = "$host" ] && [ -x "$here/target/release/undo" ]; then
+        bin=$here/target/release/undo
+        lib=$here/target/release/libundo.so
+    fi
+fi
+
 [ -x "$bin" ] || die "$bin is not an executable"
 [ -r "$lib" ] || die "$lib is unreadable"
 
