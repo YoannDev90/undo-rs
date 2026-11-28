@@ -449,6 +449,10 @@ two bugs in this repo — zsh read `$words[1]`, which is `undo` itself, so
 `undo restore` offered session ids instead of checkpoint names, and fish
 offered every flag of every verb.
 
+`install.sh` also writes `~/.config/undo/undo.conf` if it is not there yet
+(all commented, so it changes nothing until you edit it) and leaves it out of
+its manifest: `undo uninstall` removes the program, never your settings.
+
 Then add the hook for your shell and open a new terminal:
 
 ```sh
