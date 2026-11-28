@@ -331,15 +331,25 @@ rather than refusing.
 
 `LD_PRELOAD` only reaches dynamically linked programs that go through libc.
 Not covered: static binaries and raw-syscall programs (Go binaries), `sudo`
-and setuid programs, and writes made through an `mmap` of a file the session
-never opened -- a mapping is made with `mmap` and then written without a
-syscall, so there is nothing to intercept between the map and the page that
-changes. A `write`, a `pwrite`, `writev`, `sendfile`, `copy_file_range` or a
-`splice` through a descriptor opened before the session is captured: the
-file is copied just before the first byte lands, and the descriptor is
-resolved once rather than on every call. Anything run outside the hooked
-shell is not captured at all (use `undo run` there). This is a safety net,
-not a backup.
+and setuid programs, and a mapping that already existed when the session
+started -- a program that inherits one, or maps a file in a parent process
+and then writes the pages, has no call left to hook.
+
+A `write`, a `pwrite`, `writev`, `sendfile`, `copy_file_range` or a `splice`
+through a descriptor opened before the session is captured: the file is
+copied just before the first byte lands, and the descriptor is resolved once
+rather than on every call.
+
+A shared writable mapping (`mmap` with `PROT_WRITE` and `MAP_SHARED`, which
+is how databases and some editors write) is captured when the mapping is
+made, because there is nothing between the map and the page that changes:
+the file is kept up front, once, and the mapping then does what it likes.
+That costs one copy of the file at map time, which is the price of not
+losing what the pages write later. `MAP_PRIVATE` mappings write nothing
+back and are not kept.
+
+Anything run outside the hooked shell is not captured at all (use `undo run`
+there). This is a safety net, not a backup.
 
 Same platform support as the original: Linux, glibc or musl, amd64 and arm64.
 macOS is out because SIP strips injection into system binaries.

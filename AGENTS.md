@@ -50,6 +50,10 @@ Everything in `crates/undo-shim` runs inside someone else's libc call:
 - paths are `[u8; PMAX]`/`&[u8]`, never `String`; filenames need not be UTF-8;
 - the journal format and session layout must stay byte-compatible with the
   Go implementation; `tests/differential.sh` is the guard.
+- a hook that cannot see the write has to save before it can happen. A shared
+  writable mapping is kept at `mmap` time, because the stores that follow are
+  page stores with no call to intercept; `MAP_PRIVATE` writes nothing back and
+  is not kept. Anything inherited already mapped cannot be caught at all.
 - never resolve a symbol musl does not export. musl has `pwrite`, `fopen`,
   `stat` and `ftruncate`, not the `*64` aliases glibc adds for LFS; resolving
   `pwrite64` there gave ENOSYS, so every backup made by copying was

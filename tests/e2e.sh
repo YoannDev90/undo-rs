@@ -774,6 +774,58 @@ redo "$c"
     $(cat "$c/c.txt") == srcd && $(cat "$c/d.txt") == sr ]] &&
     ok "redo puts the writes back" || no "redo puts the writes back"
 
+echo "== writes through a shared mapping =="
+
+# A mapping arms itself and then changes pages with no syscall in between, so
+# there is nothing to hook after the map: the file is kept when the mapping is
+# made. The descriptors come from before the session, which is the case that
+# has no backup of its own yet.
+cat >"$work/mapped.py" <<'PY'
+import ctypes, mmap, os, sys
+libc = ctypes.CDLL(None, use_errno=True)
+cwd, sess = sys.argv[1], sys.argv[2]
+os.chdir(cwd)
+fd = os.open("mapped.txt", os.O_RDWR)
+private = os.open("private.txt", os.O_RDWR)
+reader = os.open("reader.txt", os.O_RDONLY)
+libc.setenv(b"UNDO_SESSION", sess.encode(), 1)
+m = mmap.mmap(fd, 0, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE)
+m[0:4] = b"ONE\n"
+m.flush()
+m.close()
+os.close(fd)
+p = mmap.mmap(private, 0, mmap.MAP_PRIVATE, mmap.PROT_READ | mmap.PROT_WRITE)
+p[0:4] = b"TWO\n"
+p.close()
+os.close(private)
+r = mmap.mmap(reader, 0, mmap.MAP_SHARED, mmap.PROT_READ)
+r.close()
+os.close(reader)
+created = os.open("created.txt", os.O_RDWR | os.O_CREAT)
+c = mmap.mmap(created, 0, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE)
+c[0:4] = b"NEW\n"
+c.close()
+os.close(created)
+PY
+c=$(fresh)
+printf 'one\ntwo\nthree\n' >"$c/mapped.txt"
+printf 'one\ntwo\n' >"$c/private.txt"
+printf 'one\ntwo\n' >"$c/reader.txt"
+run "$c" 'printf marker > marker.txt'
+sid=$("$bin" list --json | python3 -c 'import json,sys; print(json.load(sys.stdin)[0]["id"])')
+env -u UNDO_SESSION LD_PRELOAD=$lib \
+    python3 "$work/mapped.py" "$c" "$UNDO_DATA_DIR/sessions/$sid" 2>/dev/null
+[[ $(head -1 "$c/mapped.txt") == ONE ]] && ok "the mapping changed the file" || no "the mapping changed the file"
+[[ $(head -1 "$c/private.txt") == one ]] && ok "a private mapping is not written back" || no "a private mapping is not written back"
+j="$UNDO_DATA_DIR/sessions/$sid/journal"
+[[ $(grep -c "^mod\b.*mapped\.txt" "$j") -eq 1 ]] && ok "a shared writable mapping keeps the file once" || no "a shared writable mapping keeps the file once"
+grep -q '^mod\b.*private\.txt' "$j" && no "a private mapping is not kept" || ok "a private mapping is not kept"
+grep -q '^mod\b.*reader\.txt' "$j" && no "a read-only mapping is not kept" || ok "a read-only mapping is not kept"
+grep -q '^mod\b.*created\.txt' "$j" && no "a mapping of a file the session made is not kept twice" || ok "a mapping of a file the session made is not kept twice"
+undo "$c"
+[[ $(tr '\n' ' ' <"$c/mapped.txt") == "one two three " ]] && ok "undo puts the mapped file back" || no "undo puts the mapped file back"
+[[ ! -e $c/created.txt ]] && ok "undo removes the file the mapping created" || no "undo removes the file the mapping created"
+
 c=$(fresh)
 sparse_make "$c/g"
 want=$(sha256sum "$c/g" | cut -d' ' -f1)

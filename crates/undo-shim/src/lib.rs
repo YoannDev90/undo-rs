@@ -1237,6 +1237,80 @@ pub unsafe extern "C" fn pwritev2(
     rc
 }
 
+// ----------------------------------------------------------- mappings
+
+/// A shared writable mapping changes the file without another call: the
+/// program stores into a page and the kernel writes it back. Nothing happens
+/// between the map and the page that a hook could see, so the content has to
+/// be kept when the mapping is made, before the first store can land.
+fn map_before(fd: c_int) {
+    tls(|t| {
+        if t.is_clean(fd) {
+            return;
+        }
+        t.mark_clean(fd);
+        let Some(dir) = sys::session_dir() else {
+            return;
+        };
+        let abs = &mut t.wabs;
+        let bak = &mut t.wbak;
+        if fd_path(fd, abs).is_none() {
+            return;
+        }
+        let Some(st) = lstat(abs) else {
+            return;
+        };
+        if !is_reg(&st) || ignored(cbytes(abs)) {
+            return;
+        }
+        if created_seen(cbytes(abs), dir) || mod_seen(cbytes(abs), dir) {
+            return;
+        }
+        if save_file(abs, true, bak) {
+            jwrite(b"mod", &[cbytes(abs), cbytes(bak)]);
+        } else {
+            jwrite(b"lost", &[cbytes(abs), b"mmap"]);
+        }
+    })
+}
+
+type MmapFn = unsafe extern "C" fn(*mut c_void, size_t, c_int, c_int, c_int, off_t) -> *mut c_void;
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mmap(
+    addr: *mut c_void,
+    len: size_t,
+    prot: c_int,
+    flags: c_int,
+    fd: c_int,
+    off: off_t,
+) -> *mut c_void {
+    let real = real!(b"mmap\0", MmapFn);
+    let writes_back = prot & libc::PROT_WRITE != 0
+        && flags & libc::MAP_SHARED != 0
+        && flags & libc::MAP_ANONYMOUS == 0
+        && fd >= 0;
+    if !writes_back || !armed() {
+        return real(addr, len, prot, flags, fd, off);
+    }
+    if let Some(_g) = Reentry::acquire() {
+        map_before(fd);
+    }
+    real(addr, len, prot, flags, fd, off)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mmap64(
+    addr: *mut c_void,
+    len: size_t,
+    prot: c_int,
+    flags: c_int,
+    fd: c_int,
+    off: i64,
+) -> *mut c_void {
+    mmap(addr, len, prot, flags, fd, off as off_t)
+}
+
 // The descriptor that receives the bytes is the one whose file changes, and
 // it is the only one that needs keeping; the source is only read.
 
